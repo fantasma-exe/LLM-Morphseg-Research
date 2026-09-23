@@ -1,1 +1,2 @@
-resume_from_checkpoint: null
+resume: false
+seed: 42

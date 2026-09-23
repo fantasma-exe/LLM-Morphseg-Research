@@ -1,202 +1,805 @@
-import hydra
+"""
+LightningDataModule для SFT морфемной сегментации (Qwen3 / Gemma3).
+
+Ожидаемые поля примера датасета:
+    * ``input``     — слово для разбора;
+    * ``output``    — эталонный морфемный разбор;
+    * ``reasoning`` — (опционально) рассуждение для CoT-дистилляции.
+
+Режимы reasoning:
+    * ``reasoning_mode="none"``         — учим только финальному ответу;
+    * ``reasoning_mode="from_dataset"`` — подмешиваем в assistant-сообщение
+      поле ``reasoning`` через шаблон ``reasoning_format``.
+
+Совместимость с transformers:
+    В transformers 5.x ``apply_chat_template(tokenize=True)`` возвращает
+    ``BatchEncoding`` вместо ``list[int]``. Все вызовы идут через обёртку
+    ``_apply_chat_template_to_ids``, которая нормализует результат к
+    плоскому ``list[int]``, чтобы код не зависел от версии библиотеки.
+"""
+
+from __future__ import annotations
+
+import logging
 import os
+from collections.abc import Callable
+from functools import partial
+from typing import Any, Literal
 
+import hydra
 import pytorch_lightning as L
-
+from datasets import Dataset, DatasetDict, load_dataset, load_from_disk
 from omegaconf import DictConfig
-from datasets import load_dataset, load_from_disk, DatasetDict
 from torch.utils.data import DataLoader
 from transformers import PreTrainedTokenizer
-from functools import partial
 
-from morphseg.utils import (
-    dictconfig_to_dict,
-    get_datamodule_hash,
-)
+from morphseg.utils import dictconfig_to_dict, get_datamodule_hash
+
+ReasoningMode = Literal["none", "from_dataset"]
+PaddingSide = Literal["left", "right"]
+
+logger = logging.getLogger(__name__)
 
 
 class MorphologyDataModule(L.LightningDataModule):
+    """DataModule для обучения морфемной сегментации."""
+
     def __init__(
         self,
         tokenizer: PreTrainedTokenizer,
         data_paths: DictConfig,
         cache_dir: str,
-        prompt_template: DictConfig,
+        prompt: DictConfig,
         train_dataloader_cfg: DictConfig,
         val_dataloader_cfg: DictConfig,
-        tokenizer_prompt_cfg: DictConfig,
-        tokenizer_full_text_cfg: DictConfig,
         train_collator_cfg: DictConfig,
         val_collator_cfg: DictConfig,
-        logic_version: str = "v2_version",
+        data_sizes: DictConfig | None = None,
+        reasoning_mode: ReasoningMode = "none",
+        reasoning_field: str = "reasoning",
+        reasoning_format: str = "{reasoning}\n</think>\n\n{answer}",
+        logic_version: str = "v1_chatml",
+        log_examples: bool = True,
+        map_batch_size: int = 500,
     ) -> None:
         super().__init__()
 
         self.save_hyperparameters(ignore=["tokenizer"])
 
-        self.tokenizer = tokenizer
-        self.prompt_template = prompt_template.text
-        self.logic_version = logic_version
+        self.tokenizer: PreTrainedTokenizer = tokenizer
+        self.user_prompt: str = prompt.user
+        self.system_prompt: str | None = prompt.system
+        self.logic_version: str = logic_version
+        self.log_examples: bool = log_examples
 
-        self.data_files = dictconfig_to_dict(data_paths, resolve=True)
-        self.tokenizer_prompt_kwargs = dictconfig_to_dict(tokenizer_prompt_cfg)
-        self.tokenizer_full_text_kwargs = dictconfig_to_dict(tokenizer_full_text_cfg)
-        self.train_cfg = dictconfig_to_dict(train_dataloader_cfg)
-        self.val_cfg = dictconfig_to_dict(val_dataloader_cfg)
+        self.reasoning_mode: ReasoningMode = reasoning_mode
+        self.reasoning_field: str = reasoning_field
+        self.reasoning_format: str = reasoning_format
 
-        self.cache_id = get_datamodule_hash(
+        self._logged_first_train: bool = False
+
+        self.data_files: dict[str, Any] = dictconfig_to_dict(data_paths, resolve=True)
+        self.train_cfg: dict[str, Any] = dictconfig_to_dict(train_dataloader_cfg)
+        self.val_cfg: dict[str, Any] = dictconfig_to_dict(val_dataloader_cfg)
+
+        # --------------------------------------------------------------
+        # NEW: data_sizes — сколько примеров брать из каждого сплита.
+        # None / отсутствие ключа = брать весь сплит.
+        # --------------------------------------------------------------
+        if data_sizes is not None:
+            self.data_sizes: dict[str, int | None] = dictconfig_to_dict(data_sizes)
+        else:
+            self.data_sizes = {}
+
+        _allowed = {"train", "val", "test"}
+        _unknown = set(self.data_sizes) - _allowed
+        if _unknown:
+            raise ValueError(
+                f"Unknown keys in data_sizes: {_unknown}. Allowed: {sorted(_allowed)}"
+            )
+
+        self.map_batch_size: int = int(map_batch_size)
+
+        # --------------------------------------------------------------
+        # cache_id: обязательно включаем data_sizes, иначе кэш от 74k
+        # подхватится при запуске с 10k (и наоборот).
+        # --------------------------------------------------------------
+        self.cache_id: str = get_datamodule_hash(
             self.data_files,
             tokenizer.name_or_path,
-            self.prompt_template,
+            self.user_prompt,
             self.logic_version,
+            self.system_prompt or "",
+            self.reasoning_mode,
+            self.data_sizes,
         )
-        self.cache_dir = os.path.join(cache_dir, self.cache_id)
+
+        self.cache_dir: str = os.path.join(cache_dir, self.cache_id)
 
         self.train_collator = hydra.utils.instantiate(
-            train_collator_cfg,
-            tokenizer=self.tokenizer,
+            train_collator_cfg, tokenizer=self.tokenizer
         )
         self.val_collator = hydra.utils.instantiate(
             val_collator_cfg, tokenizer=self.tokenizer
         )
 
-    def _tokenize_train(self, example: dict[str, str]) -> dict:
-        word, target = example["input"].lstrip(), example["output"].strip()
+    # ================================================================== #
+    #                       ТОКЕНИЗАТОР: ОБЁРТКИ                         #
+    # ================================================================== #
 
-        prompt_text = self.prompt_template.format(word=word)
-        prompt_part = f"{self.tokenizer.bos_token}{prompt_text}"
+    @staticmethod
+    def _to_id_list(encoded: Any) -> list[int]:
+        """Приводит вывод ``apply_chat_template`` / ``tokenizer`` к ``list[int]``.
 
-        tokenized_prompt = self.tokenizer(
-            prompt_text,
-            add_special_tokens=False,
-            **self.tokenizer_prompt_kwargs,
+        Поддерживает:
+            * ``list[int]`` — обычный случай (transformers 4.x c return_dict=False);
+            * ``BatchEncoding`` / ``ModelOutput`` — берём ``.input_ids``;
+            * ``dict`` — берём ``["input_ids"]``;
+            * ``torch.Tensor`` / ``numpy.ndarray`` — через ``.tolist()``;
+            * batch-форму (список списков) — разворачиваем внешнее измерение.
+        """
+        if hasattr(encoded, "input_ids"):
+            encoded = encoded.input_ids  # type: ignore[union-attr]
+        elif isinstance(encoded, dict):
+            encoded = encoded["input_ids"]
+        if hasattr(encoded, "tolist"):
+            encoded = encoded.tolist()
+        if isinstance(encoded, list) and encoded and isinstance(encoded[0], list):
+            encoded = encoded[0]
+        return [int(x) for x in encoded]
+
+    def _apply_chat_template_to_ids(
+        self,
+        messages: list[dict[str, str]],
+        **kwargs: Any,
+    ) -> list[int]:
+        """Обёртка над ``apply_chat_template``, всегда возвращает ``list[int]``.
+
+        Все аргументы (``add_generation_prompt``, ``enable_thinking`` и т.д.)
+        прокидываются как есть. ``tokenize=True`` и ``return_dict=False``
+        выставляются принудительно.
+        """
+        encoded = self.tokenizer.apply_chat_template(
+            messages,
+            tokenize=True,
+            return_dict=False,
+            **kwargs,
         )
+        return self._to_id_list(encoded)
 
-        full_text = f"{prompt_part}{target}{self.tokenizer.eos_token}"
+    # ================================================================== #
+    #                     ФОРМИРОВАНИЕ СООБЩЕНИЙ                         #
+    # ================================================================== #
 
-        tokenized_full = self.tokenizer(
-            full_text,
-            add_special_tokens=False,
-            **self.tokenizer_full_text_kwargs,
-        )
+    def _build_user_content(self, example: dict[str, Any]) -> str:
+        """Собирает содержимое user-сообщения: шаблон + слово."""
+        word = example["input"].strip()
+        return self.user_prompt.format(word=word)
 
-        input_ids = tokenized_full["input_ids"]
-        prompt_len = len(tokenized_prompt["input_ids"])  # type: ignore
-        labels = [-100] * prompt_len + input_ids[prompt_len:]  # type: ignore
+    def _build_assistant_content(self, example: dict[str, Any]) -> str:
+        """Собирает содержимое assistant-сообщения.
+
+        Если включён ``reasoning_mode="from_dataset"`` и в примере есть
+        непустое поле ``reasoning``, оно подставляется в ``reasoning_format``
+        вместе с финальным ответом. Иначе возвращается только ответ.
+        """
+        answer: str = example["output"].strip()
+
+        if self.reasoning_mode == "none":
+            return answer
+
+        reasoning = (example.get(self.reasoning_field) or "").strip()
+        if not reasoning:
+            return answer
+
+        return self.reasoning_format.format(reasoning=reasoning, answer=answer)
+
+    def _build_messages(
+        self,
+        example: dict[str, Any],
+        with_assistant: bool,
+    ) -> list[dict[str, str]]:
+        """Собирает список сообщений в формате ChatML.
+
+        Args:
+            example: пример датасета.
+            with_assistant: добавлять ли реплику ассистента.
+                True — для train / val_loss, False — для генерации.
+        """
+        messages: list[dict[str, str]] = []
+
+        if self.system_prompt:
+            messages.append({"role": "system", "content": self.system_prompt})
+
+        messages.append({"role": "user", "content": self._build_user_content(example)})
+
+        if with_assistant:
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": self._build_assistant_content(example),
+                }
+            )
+
+        return messages
+
+    # ================================================================== #
+    #                          ТОКЕНИЗАЦИЯ                               #
+    # ================================================================== #
+
+    def _tokenize_train(self, examples: dict[str, list]) -> dict[str, list]:
+        """Токенизация для обучения (SFT), батчированная версия.
+
+        Лосс считается только на реплике ассистента: промпт маскируется -100.
+        Принимает словарь списков (batched=True), возвращает словарь списков.
+        """
+        batch_size = len(examples["input"])
+        input_ids_batch: list[list[int]] = []
+        labels_batch: list[list[int]] = []
+        attention_mask_batch: list[list[int]] = []
+
+        # 16k токенов на пример — это уже заведомо баг шаблона/токенизатора.
+        MAX_SEQ_LEN_SANITY = 16384
+
+        for i in range(batch_size):
+            example = {key: values[i] for key, values in examples.items()}
+            messages = self._build_messages(example, with_assistant=True)
+
+            if not self._logged_first_train:
+                logger.info("[_tokenize_train] первый пример, messages=%r", messages)
+                self._logged_first_train = True
+
+            prompt_ids = self._apply_chat_template_to_ids(
+                messages[:-1],
+                add_generation_prompt=True,
+                enable_thinking=False,
+            )
+            full_ids = self._apply_chat_template_to_ids(
+                messages,
+                add_generation_prompt=False,
+                enable_thinking=False,
+            )
+
+            # --------------------------------------------------------------
+            #                  SANITY-CHECK: длина
+            # --------------------------------------------------------------
+            if len(full_ids) > MAX_SEQ_LEN_SANITY:
+                raise ValueError(
+                    f"full_ids length {len(full_ids)} > {MAX_SEQ_LEN_SANITY}. "
+                    f"Похоже, шаблон чата или токенизатор сломаны. "
+                    f"input={example.get('input', '')[:120]!r}, "
+                    f"output={example.get('output', '')[:120]!r}, "
+                    f"tail of decoded: "
+                    f"{self.tokenizer.decode(full_ids[-20:], skip_special_tokens=False)!r}"
+                )
+
+            # --------------------------------------------------------------
+            #                       ЗАЩИТНЫЕ ПРОВЕРКИ
+            # --------------------------------------------------------------
+            if not prompt_ids:
+                raise ValueError(
+                    "prompt_ids пуст. Проверьте шаблон чата и содержимое messages. "
+                    f"messages={messages!r}"
+                )
+            if not full_ids:
+                raise ValueError(
+                    "full_ids пуст. Проверьте шаблон чата и содержимое messages. "
+                    f"messages={messages!r}"
+                )
+
+            if full_ids[: len(prompt_ids)] != prompt_ids:
+                raise ValueError(
+                    "prompt_ids не является префиксом full_ids. "
+                    f"len(prompt_ids)={len(prompt_ids)}, len(full_ids)={len(full_ids)}. "
+                    f"Хвост prompt_ids: {prompt_ids[-5:]!r}. "
+                    f"Соответствующий кусок full_ids: "
+                    f"{full_ids[max(0, len(prompt_ids) - 5) : len(prompt_ids)]!r}. "
+                    "Скорее всего, шаблон чата содержит переменную часть "
+                    "(дата, счётчик, случайность)."
+                )
+
+            if len(full_ids) <= len(prompt_ids):
+                raise ValueError(
+                    f"len(full_ids)={len(full_ids)} <= len(prompt_ids)={len(prompt_ids)}. "
+                    "Похоже, assistant-сообщение пустое. "
+                    f"messages={messages!r}"
+                )
+
+            prompt_len: int = len(prompt_ids)
+            labels: list[int] = [-100] * prompt_len + full_ids[prompt_len:]
+
+            if all(lbl == -100 for lbl in labels):
+                raise ValueError(
+                    "Все labels == -100. Нет ни одного supervised-токена. "
+                    f"messages={messages!r}"
+                )
+
+            # full_ids уже свежий list, копия не нужна.
+            input_ids_batch.append(full_ids)
+            labels_batch.append(labels)
+            attention_mask_batch.append([1] * len(full_ids))
 
         return {
-            "input_ids": input_ids,
-            "labels": labels,
-            "attention_mask": tokenized_full["attention_mask"],
+            "input_ids": input_ids_batch,
+            "labels": labels_batch,
+            "attention_mask": attention_mask_batch,
         }
 
-    def _tokenize_validation(self, example: dict[str, str]) -> dict:
-        word, target = example["input"].lstrip(), example["output"].strip()
+    def _tokenize_validation(self, examples: dict[str, list]) -> dict[str, list]:
+        """Токенизация для генерационной валидации (только промпт), батчированная."""
+        batch_size = len(examples["input"])
+        input_ids_batch: list[list[int]] = []
+        attention_mask_batch: list[list[int]] = []
+        targets_batch: list[str] = []
+        words_batch: list[str] = []
 
-        prompt_text = self.prompt_template.format(word=word)
-        prompt_part = f"{self.tokenizer.bos_token}{prompt_text}"
+        for i in range(batch_size):
+            example = {key: values[i] for key, values in examples.items()}
+            messages = self._build_messages(example, with_assistant=False)
 
-        tokenized_prompt = self.tokenizer(
-            prompt_part,
-            add_special_tokens=False,
-            **self.tokenizer_prompt_kwargs,
-        )
+            prompt_ids = self._apply_chat_template_to_ids(
+                messages,
+                add_generation_prompt=True,
+                enable_thinking=False,
+            )
+
+            if not prompt_ids:
+                raise ValueError(
+                    "prompt_ids пуст на валидации. Проверьте шаблон чата. "
+                    f"messages={messages!r}"
+                )
+
+            input_ids_batch.append(list(prompt_ids))
+            attention_mask_batch.append([1] * len(prompt_ids))
+            targets_batch.append(example["output"].strip())
+            words_batch.append(example["input"].lstrip())
 
         return {
-            **tokenized_prompt,
-            "target": target,
-            "word": word,
+            "input_ids": input_ids_batch,
+            "attention_mask": attention_mask_batch,
+            "target": targets_batch,
+            "word": words_batch,
         }
+
+    # ================================================================== #
+    #                       РУЧНАЯ ТОКЕНИЗАЦИЯ                           #
+    # ================================================================== #
+
+    def _tokenize_dataset_manual(
+        self,
+        hf_dataset: Any,
+        tokenize_fn: Callable[[dict[str, list]], dict[str, list]],
+        desc: str,
+        batch_size: int,
+    ) -> Dataset:
+        """Ручная токенизация датасета без ``datasets.map``.
+
+        Обходит fingerprint-механизм ``datasets`` (который через ``dill``
+        сериализует bound-метод и может зависать на Python 3.13 +
+        Rust-токенизаторах с большим словарём).
+
+        Args:
+            hf_dataset: сырой HF-датасет.
+            tokenize_fn: функция токенизации, принимает и возвращает
+                словарь списков (batched-режим).
+            desc: человекочитаемое описание для логов.
+            batch_size: размер батча для обработки.
+
+        Returns:
+            Новый ``Dataset`` с колонками, которые вернула ``tokenize_fn``.
+        """
+        import time
+
+        n = len(hf_dataset)
+        if n == 0:
+            raise ValueError(f"[{desc}] empty dataset, cannot tokenize.")
+
+        logger.info(
+            "[%s] manual tokenization started: n=%d, batch_size=%d, RSS=%.2f GB",
+            desc,
+            n,
+            batch_size,
+            self._rss_gb(),
+        )
+
+        # Определяем колонки результата по первому батчу.
+        first_batch_slice = hf_dataset[0 : min(batch_size, n)]
+        first_result = tokenize_fn(first_batch_slice)
+        if not isinstance(first_result, dict):
+            raise TypeError(
+                f"[{desc}] tokenize_fn must return dict, got {type(first_result).__name__}"
+            )
+
+        result_keys: list[str] = list(first_result.keys())
+        accum: dict[str, list[Any]] = {k: list(v) for k, v in first_result.items()}
+
+        logger.info(
+            "[%s] result keys=%s, first batch size=%d",
+            desc,
+            result_keys,
+            len(first_result[result_keys[0]]),
+        )
+
+        t0 = time.perf_counter()
+        last_log = t0
+        processed = len(first_result[result_keys[0]])
+
+        for start in range(batch_size, n, batch_size):
+            end = min(start + batch_size, n)
+            batch_slice = hf_dataset[start:end]
+            batch_result = tokenize_fn(batch_slice)
+
+            if set(batch_result.keys()) != set(result_keys):
+                raise ValueError(
+                    f"[{desc}] batch at offset {start} returned different keys: "
+                    f"{set(batch_result.keys())} vs {set(result_keys)}"
+                )
+
+            for k in result_keys:
+                accum[k].extend(batch_result[k])
+
+            processed += len(batch_result[result_keys[0]])
+
+            # Логируем раз в ~5 секунд, чтобы не спамить.
+            now = time.perf_counter()
+            if now - last_log >= 5.0:
+                elapsed = now - t0
+                rate = processed / elapsed if elapsed > 0 else 0.0
+                eta = (n - processed) / rate if rate > 0 else float("inf")
+                logger.info(
+                    "[%s] progress %d/%d (%.1f%%) | %.1f ex/s | "
+                    "elapsed=%.1fs | ETA=%.1fs | RSS=%.2f GB",
+                    desc,
+                    processed,
+                    n,
+                    100.0 * processed / n,
+                    rate,
+                    elapsed,
+                    eta,
+                    self._rss_gb(),
+                )
+                last_log = now
+
+        elapsed = time.perf_counter() - t0
+        logger.info(
+            "[%s] tokenization loop done in %.2f sec (n=%d, %.1f ex/s). RSS=%.2f GB",
+            desc,
+            elapsed,
+            processed,
+            processed / elapsed if elapsed > 0 else 0.0,
+            self._rss_gb(),
+        )
+
+        # ------------------------------------------------------------------
+        # Сборка Dataset
+        # ------------------------------------------------------------------
+        t0 = time.perf_counter()
+        logger.info("[%s] building Dataset.from_dict...", desc)
+        ds = Dataset.from_dict(accum)
+        logger.info(
+            "[%s] Dataset.from_dict done in %.2f sec, n=%d, features=%s",
+            desc,
+            time.perf_counter() - t0,
+            len(ds),
+            ds.features,
+        )
+        return ds
+
+    # ================================================================== #
+    #                       ПОДГОТОВКА ДАННЫХ                            #
+    # ================================================================== #
+
+    def _subset(self, dataset: Any, split_name: str) -> Any:
+        """Возвращает подвыборку датасета согласно self.data_sizes."""
+        size = self.data_sizes.get(split_name)
+        if size is None:
+            return dataset
+
+        size = int(size)
+        if size <= 0:
+            raise ValueError(f"data_sizes['{split_name}'] must be positive, got {size}")
+
+        n_total = len(dataset)
+        if size >= n_total:
+            logger.info(
+                "[DATA] data_sizes['%s']=%d >= len=%d; using full split.",
+                split_name,
+                size,
+                n_total,
+            )
+            return dataset
+
+        logger.info(
+            "[DATA] subsetting %s: %d -> %d examples.",
+            split_name,
+            n_total,
+            size,
+        )
+        return dataset.select(range(size))
+
+    @staticmethod
+    def _rss_gb() -> float:
+        """Текущий RSS процесса в гигабайтах (или -1, если psutil нет)."""
+        try:
+            import psutil
+
+            return psutil.Process(os.getpid()).memory_info().rss / 1e9
+        except Exception:
+            return -1.0
 
     def prepare_data(self) -> None:
+        """Токенизирует и кэширует датасет. Вызывается один раз.
+
+        Использует ручную токенизацию без ``datasets.map`` — обходит
+        fingerprint-механизм ``datasets``, который через ``dill`` может
+        зависать на Python 3.13 + Rust-токенизаторах с большим словарём.
+        """
+        import time
+
+        t_start = time.perf_counter()
+        logger.info("[DATA] prepare_data() started. cache_dir=%s", self.cache_dir)
+        logger.info("[DATA] RSS at start: %.2f GB", self._rss_gb())
+
         if os.path.exists(self.cache_dir):
+            logger.info(
+                "[DATA] cache dir exists: %s — skip tokenization.", self.cache_dir
+            )
             return
 
+        logger.warning(
+            "[DATA] cache dir doesn't exist: %s — will tokenize.", self.cache_dir
+        )
+
+        # ------------------------------------------------------------------
+        # 1. Загрузка сырого датасета
+        # ------------------------------------------------------------------
+        logger.info("[DATA] loading raw dataset from %r", self.data_files)
+        t0 = time.perf_counter()
         raw_dataset = load_dataset("json", data_files=self.data_files)
+        logger.info(
+            "[DATA] load_dataset finished in %.2f sec. splits=%s. RSS=%.2f GB",
+            time.perf_counter() - t0,
+            list(raw_dataset.keys()),
+            self._rss_gb(),
+        )
 
-        train_dataset = raw_dataset["train"].map(
+        # ------------------------------------------------------------------
+        # 1b. Подвыборки согласно data_sizes
+        # ------------------------------------------------------------------
+        train_raw = self._subset(raw_dataset["train"], "train")
+        val_raw = self._subset(raw_dataset["val"], "val")
+
+        logger.info(
+            "[DATA] effective sizes: train=%d, val=%d. RSS=%.2f GB",
+            len(train_raw),
+            len(val_raw),
+            self._rss_gb(),
+        )
+
+        # ------------------------------------------------------------------
+        # 2. Токенизация train
+        # ------------------------------------------------------------------
+        train_dataset = self._tokenize_dataset_manual(
+            train_raw,
             self._tokenize_train,
-            remove_columns=raw_dataset["train"].column_names,
-            desc="Tokenizing train dataset",
+            desc="train",
+            batch_size=self.map_batch_size,
         )
-        val_dataset = raw_dataset["val"].map(
+        logger.info(
+            "[DATA] train tokenized (n=%d). RSS=%.2f GB",
+            len(train_dataset),
+            self._rss_gb(),
+        )
+
+        # ------------------------------------------------------------------
+        # 3. Токенизация val_loss
+        # ------------------------------------------------------------------
+        val_loss_dataset = self._tokenize_dataset_manual(
+            val_raw,
+            self._tokenize_train,
+            desc="val_loss",
+            batch_size=self.map_batch_size,
+        )
+        logger.info(
+            "[DATA] val_loss tokenized (n=%d). RSS=%.2f GB",
+            len(val_loss_dataset),
+            self._rss_gb(),
+        )
+
+        # ------------------------------------------------------------------
+        # 4. Токенизация val_gen
+        # ------------------------------------------------------------------
+        val_gen_dataset = self._tokenize_dataset_manual(
+            val_raw,
             self._tokenize_validation,
-            remove_columns=raw_dataset["val"].column_names,
-            desc="Tokenizing validation dataset",
+            desc="val_gen",
+            batch_size=self.map_batch_size,
+        )
+        logger.info(
+            "[DATA] val_gen tokenized (n=%d). RSS=%.2f GB",
+            len(val_gen_dataset),
+            self._rss_gb(),
         )
 
-        raw_dataset["train"] = train_dataset
-        raw_dataset["val"] = val_dataset
-
+        # ------------------------------------------------------------------
+        # 5. Сохранение на диск
+        # ------------------------------------------------------------------
         tokenized_dataset = DatasetDict(
             {
                 "train": train_dataset,
-                "val": val_dataset,
+                "val_loss": val_loss_dataset,
+                "val_gen": val_gen_dataset,
             }
         )
 
+        logger.info(
+            "[DATA] saving tokenized dataset to %s ... RSS=%.2f GB",
+            self.cache_dir,
+            self._rss_gb(),
+        )
+        t0 = time.perf_counter()
         tokenized_dataset.save_to_disk(self.cache_dir)
+        logger.info(
+            "[DATA] save_to_disk finished in %.2f sec. RSS=%.2f GB",
+            time.perf_counter() - t0,
+            self._rss_gb(),
+        )
+
+        logger.info(
+            "[DATA] prepare_data() done in %.2f sec total.",
+            time.perf_counter() - t_start,
+        )
 
     def setup(self, stage: str | None = None) -> None:
+        """Загружает кэш и раскладывает датасеты по сплитам."""
         tokenized_dataset = load_from_disk(self.cache_dir)
 
-        if stage == "fit" or stage == "test":
+        if stage in ("fit", None):
             self.train_ds = tokenized_dataset["train"]
-            self.val_ds = tokenized_dataset["val"]
+            self.val_loss_ds = tokenized_dataset["val_loss"]
+            self.val_gen_ds = tokenized_dataset["val_gen"]
+
+            if self.log_examples:
+                self._log_example("train", self.train_ds[0])
+                self._log_example("val_gen", self.val_gen_ds[0])
+
+        if stage in ("test", "predict"):
+            self.test_ds = tokenized_dataset["val_gen"]
+
+            if self.log_examples:
+                self._log_example("test", self.test_ds[0])
+
+    # ================================================================== #
+    #                         DATALOADERS                                #
+    # ================================================================== #
+
+    def _make_loader(
+        self,
+        dataset: Any,
+        collator: Any,
+        padding_side: PaddingSide,
+        cfg: dict[str, Any],
+    ) -> DataLoader:
+        """Фабрика DataLoader'ов: единая точка настройки collate_fn."""
+        return DataLoader(
+            dataset,
+            collate_fn=partial(
+                collate_fn,
+                tokenizer=self.tokenizer,
+                collator=collator,
+                padding_side=padding_side,
+            ),
+            **cfg,
+        )
 
     def train_dataloader(self) -> DataLoader:
-        train_dl = DataLoader(
-            self.train_ds,  # type: ignore
-            collate_fn=partial(
-                collate_fn,
-                tokenizer=self.tokenizer,
-                collator=self.train_collator,
-                padding_side="right",
-            ),
-            **self.train_cfg,
+        return self._make_loader(
+            self.train_ds,
+            self.train_collator,
+            padding_side="right",
+            cfg=self.train_cfg,
         )
-
-        return train_dl
 
     def val_dataloader(self) -> list[DataLoader]:
-        loss_dl = DataLoader(
-            self.train_ds,  # type:ignore
-            collate_fn=partial(
-                collate_fn,
-                tokenizer=self.tokenizer,
-                collator=self.train_collator,
-                padding_side="right",
-            ),
-            **self.val_cfg,
+        """Два валидационных лоадера: [loss, gen]."""
+        loss_dl = self._make_loader(
+            self.val_loss_ds,
+            self.train_collator,
+            padding_side="right",
+            cfg=self.val_cfg,
         )
-        gen_dl = DataLoader(
-            self.val_ds,  # type: ignore
-            collate_fn=partial(
-                collate_fn,
-                tokenizer=self.tokenizer,
-                collator=self.val_collator,
-                padding_side="left",
-            ),
-            **self.val_cfg,
+        gen_dl = self._make_loader(
+            self.val_gen_ds,
+            self.val_collator,
+            padding_side="left",
+            cfg=self.val_cfg,
         )
-
         return [loss_dl, gen_dl]
 
     def test_dataloader(self) -> DataLoader:
-        test_dl = DataLoader(
-            self.val_ds,  # type: ignore
-            collate_fn=partial(
-                collate_fn,
-                tokenizer=self.tokenizer,
-                collator=self.val_collator,
-                padding_side="left",
-            ),
-            **self.val_cfg,
+        return self._make_loader(
+            self.test_ds,
+            self.val_collator,
+            padding_side="left",
+            cfg=self.val_cfg,
         )
 
-        return test_dl
+    # ================================================================== #
+    #                            ЛОГИРОВАНИЕ                             #
+    # ================================================================== #
+
+    def _log_example(
+        self,
+        name: str,
+        example: dict[str, Any],
+        max_chars: int = 2000,
+    ) -> None:
+        """Печатает один токенизированный пример для отладки.
+
+        Для train / val_loss: показывает полный текст и ту часть, где
+        labels != -100 (то есть на чём реально считается лосс).
+        Для val_gen / test: показывает промпт и эталонный target.
+
+        Args:
+            name: человекочитаемое имя сплита для лога.
+            example: один элемент датасета после токенизации.
+            max_chars: обрезать длинные тексты, чтобы не засорять лог.
+        """
+        # На случай, если из датасета прилетит BatchEncoding/тензор —
+        # нормализуем так же, как в _tokenize_train.
+        input_ids: list[int] = self._to_id_list(example["input_ids"])
+        labels: list[int] | None = example.get("labels")
+
+        # Декодируем БЕЗ удаления спецтокенов — иначе не увидим ChatML-обёртку.
+        full_text = self.tokenizer.decode(input_ids, skip_special_tokens=False)
+        if len(full_text) > max_chars:
+            full_text = (
+                full_text[:max_chars] + f"... [truncated, total {len(full_text)} chars]"  # type: ignore
+            )
+
+        logger.info("=" * 80)
+        logger.info(f"[{name}] len(input_ids) = {len(input_ids)}")
+        logger.info(f"[{name}] FULL TEXT:\n{full_text}")
+
+        if labels is not None:
+            labels_list = (
+                self._to_id_list(labels) if not isinstance(labels, list) else labels
+            )
+            sup_start = next(
+                (i for i, lbl in enumerate(labels_list) if lbl != -100),
+                len(labels_list),
+            )
+            supervised_ids = input_ids[sup_start:]
+            supervised_text = self.tokenizer.decode(
+                supervised_ids, skip_special_tokens=False
+            )
+            if len(supervised_text) > max_chars:
+                supervised_text = supervised_text[:max_chars] + "... [truncated]"  # type: ignore
+
+            logger.info(
+                f"[{name}] SUPERVISED PART (labels != -100), "
+                f"len = {len(supervised_ids)}:\n{supervised_text}"
+            )
+
+        if "target" in example:
+            logger.info(f"[{name}] TARGET: {example['target']}")
+        if "word" in example:
+            logger.info(f"[{name}] WORD: {example['word']}")
+
+        logger.info("=" * 80)
 
 
-def collate_fn(batch, tokenizer, collator, padding_side):
+# ====================================================================== #
+#                            COLLATE FN                                  #
+# ====================================================================== #
+
+
+def collate_fn(
+    batch: list[dict[str, Any]],
+    tokenizer: PreTrainedTokenizer,
+    collator: Any,
+    padding_side: PaddingSide,
+) -> dict[str, Any]:
+    """Ставит сторону паддинга токенизатору и вызывает реальный коллатор."""
     tokenizer.padding_side = padding_side
     return collator(batch)

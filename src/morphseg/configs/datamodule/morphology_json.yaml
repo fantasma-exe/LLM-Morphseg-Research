@@ -1,5 +1,5 @@
 defaults:
-  - prompt_template: base_tikhonov
+  - prompt: base_tikhonov
   - _self_
 
 _target_: morphseg.datamodules.MorphologyDataModule
@@ -10,15 +10,14 @@ data_paths:
 
 cache_dir: .cache/tokenized
 
-tokenizer_prompt_cfg:
-  truncation: true
-  max_length: 800
-  padding: false
+reasoning_mode: none
+reasoning_field: reasoning
+reasoning_format: "{reasoning}\n</think>\n\n{answer}"
 
-tokenizer_full_text_cfg:
-  truncation: true
-  max_length: 900
-  padding: false
+data_sizes:
+  train: 10000
+  val: 500
+map_batch_size: 200
 
 train_dataloader_cfg:
   batch_size: 4
@@ -46,4 +45,4 @@ train_collator_cfg:
   label_pad_token_id: -100
   return_tensors: "pt"
 
-logic_version: v6_version
+logic_version: v1_chatml

@@ -1,11 +1,11 @@
-import hydra
-
-import torch.multiprocessing as mp
-
-from transformers import AutoTokenizer
-from omegaconf import DictConfig, OmegaConf
-from pathlib import Path
 from datetime import datetime
+from pathlib import Path
+
+import hydra
+import torch.multiprocessing as mp
+from omegaconf import DictConfig, OmegaConf
+from pytorch_lightning import seed_everything
+from transformers import AutoTokenizer
 
 from morphseg.utils import load_checkpoint_path, load_json, save_run_info
 
@@ -17,12 +17,17 @@ def test(cfg: DictConfig) -> None:
     print(OmegaConf.to_yaml(cfg))
 
     try:
+        seed_everything(cfg.training.seed, workers=True)
+
         run_info = load_json(str(Path(cfg.run_info_dir) / "run_info.json"))
         run_info["test"] = {
             "status": "running",
             "started_at": datetime.now().isoformat(),
             "test_run_dir": str(Path.cwd().absolute()),
         }
+
+        if "experiment_name" not in run_info:
+            run_info["experiment_name"] = cfg.experiment.name
 
         best_ckpt_path = load_checkpoint_path(cfg.run_info_dir, "best_ckpt")
 
@@ -32,6 +37,7 @@ def test(cfg: DictConfig) -> None:
             cfg.model,
             tokenizer=tokenizer,
             ckpt_path=best_ckpt_path,
+            save_path=cfg.run.dir,
             _recursive_=False,
         )
         datamodule = hydra.utils.instantiate(

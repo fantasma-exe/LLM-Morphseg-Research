@@ -6,7 +6,7 @@ model_cfg:
   trust_remote_code: true
   max_tokens_val_generation: 128
   use_grad_checkpointing: true
-  clean_memory_every_nsteps: 150
+  clean_memory_every_nsteps: 50
 
 log_cfg:
   max_epochs: ${trainer.max_epochs}
@@ -29,7 +29,7 @@ optimizer_cfg:
 scheduler_cfg:
   _target_: morphseg.scheduler.build_scheduler
   total_steps: ${trainer.max_epochs}
-  warmup_ratio: 0.15
+  warmup_ratio: 0.1
 
   scheduler_cfg:
     _target_: torch.optim.lr_scheduler.SequentialLR

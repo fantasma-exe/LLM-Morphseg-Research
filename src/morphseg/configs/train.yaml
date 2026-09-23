@@ -6,8 +6,14 @@ defaults:
   - trainer: gpu_base
   - logger: csv
 
+experiment:
+  name: base_tikhonov
+  id: 0
+
 run:
   dir: outputs/${now:%Y-%m-%d}/${now:%H-%M-%S}/train
+
+run_info_dir: None
 
 hydra:
   run:
@@ -17,3 +23,7 @@ hydra:
   sweep:
     dir: ${run.dir}
     subdir: ${hydra.job.num}
+
+  job_logging:
+    root:
+      level: INFO

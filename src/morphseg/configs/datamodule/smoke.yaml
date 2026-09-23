@@ -1,5 +1,6 @@
 defaults:
   - morphology_json
+  - override prompt: base_tikhonov 
 
 data_paths:
   train: data/dirty-oov/ru/tikhonov/smoke_train.jsonl
