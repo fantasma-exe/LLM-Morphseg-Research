@@ -1,0 +1,15 @@
+base:
+  max_new_tokens: null
+  num_beams: 1
+  do_sample: false
+
+retry:
+  max_new_tokens: null
+  num_beams: 1
+  do_sample: true
+  temperature_start: 0.7
+  temperature_step: 0.1
+  top_p: 0.8
+  top_k: 20
+  min_p: 0.0
+  repetition_penalty: 1.1

@@ -2,18 +2,24 @@ defaults:
   - _self_
   - datamodule: morphology_json
   - model: morphseg_module
-  - training: run_params
   - trainer: gpu_base
   - logger: csv
+  - const: params
 
 experiment:
   name: base_tikhonov
   id: 0
 
+stage:
+  name: default
+  init_from: null            # null → с нуля; "stage1" → инициализация весами stage1
+  force_restart: false       # true → перезапустить стейдж с нуля, игнорируя last.ckpt
+  rerun_finished: false      # true → перезапустить, даже если status=finished
+
 run:
   dir: outputs/${now:%Y-%m-%d}/${now:%H-%M-%S}/train
 
-run_info_dir: None
+run_info_dir: null
 
 hydra:
   run:

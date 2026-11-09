@@ -38,4 +38,4 @@ outputs/
 *.txt
 
 #exclude
-!scripts/smoke_run.sh
+!scripts/run/smoke.sh

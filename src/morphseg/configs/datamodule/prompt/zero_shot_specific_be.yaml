@@ -1,0 +1,14 @@
+user: "{word}"
+
+system: |
+  You are a linguistic expert. 
+  Segment the word into morphemes strictly following the format 'morpheme:TYPE/morpheme:TYPE'. 
+  Output ONLY the segmentation.
+
+few_shot:
+- word: "перачарніць"
+  answer: "пера:PREF/чарн:ROOT/і:SUFF/ць:SUFF"
+- word: "ямісты"
+  answer: "ям:ROOT/іст:SUFF/ы:END"
+- word: "ліцэйскі"
+  answer: "ліцэй:ROOT/ск:SUFF/і:END"

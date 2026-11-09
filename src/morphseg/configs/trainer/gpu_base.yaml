@@ -9,7 +9,7 @@ callbacks:
     filename: "{epoch:02d}-{val_loss:.4f}"
     save_last: true
     every_n_epochs: 1
-    save_on_train_epoch_end: true               
+    save_on_train_epoch_end: false               
 
   - _target_: pytorch_lightning.callbacks.EarlyStopping
     monitor: val_loss
@@ -30,7 +30,7 @@ enable_progress_bar: true
 precision: bf16-mixed
 accumulate_grad_batches: 8
 
-limit_val_batches: 1.0
+limit_val_batches: 0.05
 log_every_n_steps: 10
 val_check_interval: 1.0
 gradient_clip_val: 1.0

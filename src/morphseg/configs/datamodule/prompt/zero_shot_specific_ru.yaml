@@ -1,0 +1,14 @@
+user: "{word}"
+
+system: |
+  You are a linguistic expert. 
+  Segment the word into morphemes strictly following the format 'morpheme:TYPE/morpheme:TYPE'. 
+  Output ONLY the segmentation.
+
+few_shot:
+- word: "прибрежный"
+  answer: "при:PREF/бреж:ROOT/н:SUFF/ый:END"
+- word: "водопроводный"
+  answer: "вод:ROOT/о:LINK/про:PREF/вод:ROOT/н:SUFF/ый:END"
+- word: "кое-какой"
+  answer: "кое:PREF/-:HYPN/как:ROOT/ой:END"

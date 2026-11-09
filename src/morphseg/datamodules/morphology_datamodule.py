@@ -69,6 +69,9 @@ class MorphologyDataModule(L.LightningDataModule):
         self.tokenizer: PreTrainedTokenizer = tokenizer
         self.user_prompt: str = prompt.user
         self.system_prompt: str | None = prompt.system
+        self.few_shot: list[dict[str, str]] = (
+            [dict(item) for item in prompt.few_shot] if "few_shot" in prompt else []
+        )
         self.logic_version: str = logic_version
         self.log_examples: bool = log_examples
 
@@ -210,6 +213,20 @@ class MorphologyDataModule(L.LightningDataModule):
 
         if self.system_prompt:
             messages.append({"role": "system", "content": self.system_prompt})
+
+        for shot in self.few_shot:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": self.user_prompt.format(word=shot["word"]),
+                }
+            )
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": shot["answer"],
+                }
+            )
 
         messages.append({"role": "user", "content": self._build_user_content(example)})
 
@@ -489,6 +506,83 @@ class MorphologyDataModule(L.LightningDataModule):
     #                       ПОДГОТОВКА ДАННЫХ                            #
     # ================================================================== #
 
+    @staticmethod
+    def _load_txt_split(path: str) -> Dataset:
+        """Загружает .txt со строками вида ``input<TAB>output``.
+
+        Разделитель — таб (как в примере ``цветочувствительность\tцвет:ROOT/...``);
+        на всякий случай поддерживается и разделение по первому пробельному
+        символу, если таба в строке нет.
+
+        Пустые строки и строки, начинающиеся с ``#``, пропускаются.
+        """
+        inputs: list[str] = []
+        outputs: list[str] = []
+
+        with open(path, encoding="utf-8") as f:
+            for lineno, raw in enumerate(f, 1):
+                line = raw.rstrip("\n")
+                if not line or line.lstrip().startswith("#"):
+                    continue
+
+                if "\t" in line:
+                    word, morph = line.split("\t", 1)
+                else:
+                    parts = line.split(None, 1)
+                    if len(parts) < 2:
+                        raise ValueError(
+                            f"[{path}:{lineno}] не удалось распарсить строку "
+                            f"(нет разделителя): {line!r}"
+                        )
+                    word, morph = parts
+
+                word = word.strip()
+                morph = morph.strip()
+                if not word or not morph:
+                    raise ValueError(
+                        f"[{path}:{lineno}] пустое поле input/output: {line!r}"
+                    )
+
+                inputs.append(word)
+                outputs.append(morph)
+
+        logger.info("[DATA] loaded txt split: %s (n=%d)", path, len(inputs))
+        return Dataset.from_dict({"input": inputs, "output": outputs})
+
+    def _load_raw_dataset(self, data_files: dict[str, str]) -> DatasetDict:
+        """Загружает сырой датасет из jsonl/json и/или txt.
+
+        Формат каждого сплита определяется по расширению файла:
+            * ``.jsonl`` / ``.json`` → через ``load_dataset("json", ...)``;
+            * ``.txt``               → построчный парсинг ``input<TAB>output``.
+
+        Возвращает ``DatasetDict`` с теми же именами сплитов, что и ключи
+        ``data_files`` (обычно ``train`` / ``val`` / ``test``).
+        """
+        splits: dict[str, Dataset] = {}
+
+        for split_name, path in data_files.items():
+            if not os.path.exists(path):
+                raise FileNotFoundError(
+                    f"[DATA] split '{split_name}': file not found: {path}"
+                )
+
+            lower = path.lower()
+            if lower.endswith(".txt"):
+                splits[split_name] = self._load_txt_split(path)
+            elif lower.endswith((".jsonl", ".json")):
+                # load_dataset("json", ...) вернёт DatasetDict с именем "train"
+                # для одного файла; берём единственный сплит.
+                ds = load_dataset("json", data_files=path, split="train")
+                splits[split_name] = ds
+            else:
+                raise ValueError(
+                    f"[DATA] split '{split_name}': неизвестное расширение файла "
+                    f"{path!r}. Поддерживаются: .jsonl, .json, .txt"
+                )
+
+        return DatasetDict(splits)
+
     def _subset(self, dataset: Any, split_name: str) -> Any:
         """Возвращает подвыборку датасета согласно self.data_sizes."""
         size = self.data_sizes.get(split_name)
@@ -555,7 +649,7 @@ class MorphologyDataModule(L.LightningDataModule):
         # ------------------------------------------------------------------
         logger.info("[DATA] loading raw dataset from %r", self.data_files)
         t0 = time.perf_counter()
-        raw_dataset = load_dataset("json", data_files=self.data_files)
+        raw_dataset = self._load_raw_dataset(self.data_files)
         logger.info(
             "[DATA] load_dataset finished in %.2f sec. splits=%s. RSS=%.2f GB",
             time.perf_counter() - t0,

@@ -2,18 +2,21 @@ defaults:
   - _self_
   - datamodule: morphology_json
   - model: morphseg_module
-  - training: run_params
   - trainer: gpu_base
   - logger: csv
+  - const: params
 
 experiment:
   name: base_tikhonov
   id: 0
 
+test:                        # ← NEW
+  init_from: default         # имя стейджа, чей best_ckpt тестируем
+
 run:
   dir: outputs/${now:%Y-%m-%d}/${now:%H-%M-%S}/test
 
-run_info_dir: None
+run_info_dir: null
 
 hydra:
   run:

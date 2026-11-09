@@ -1,10 +1,13 @@
+defaults:
+  - generation: base 
+  - _self_
+
 _target_: morphseg.models.MorphSegModule
 
 model_cfg:
   model_name: hf-internal-testing/tiny-random-LlamaForCausalLM
   torch_dtype: bf16
   trust_remote_code: true
-  max_tokens_val_generation: 128
   use_grad_checkpointing: true
   clean_memory_every_nsteps: 50
 

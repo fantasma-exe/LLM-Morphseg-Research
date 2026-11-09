@@ -28,6 +28,7 @@ class MorphSegModule(L.LightningModule):
         model_cfg: DictConfig,
         log_cfg: DictConfig,
         lora_cfg: DictConfig,
+        generation: DictConfig,
         tokenizer: PreTrainedTokenizer,
         quantization_cfg: DictConfig | None = None,
         optimizer_cfg: DictConfig | None = None,
@@ -41,6 +42,7 @@ class MorphSegModule(L.LightningModule):
         self.model_cfg = copy.deepcopy(model_cfg)
         self.log_cfg = log_cfg
         self.lora_cfg = dictconfig_to_dict(lora_cfg)
+        self.gen_cfg = generation
         self.optimizer_cfg = optimizer_cfg
         self.scheduler_cfg = scheduler_cfg
         self.scheduler_settings = scheduler_settings
@@ -54,7 +56,6 @@ class MorphSegModule(L.LightningModule):
         }
         torch_dtype = dtype_map.get(self.model_cfg.torch_dtype, torch.float32)
 
-        # --- опциональная квантизация ---
         bnb_cfg = None
         if quantization_cfg is not None and quantization_cfg.get(
             "use_quantization", False
@@ -131,6 +132,44 @@ class MorphSegModule(L.LightningModule):
                 or ".quant_state." in k
             )
         }
+
+    def _build_gen_kwargs(
+        self,
+        section: tp.Literal["base", "retry"],
+    ) -> dict[str, tp.Any]:
+        """Собирает kwargs для HF `generate()` из self.gen_cfg[section]."""
+        cfg = self.gen_cfg[section]
+
+        # Если у модели несколько eos токенов (например, <|im_end|> и <|endoftext|>),
+        # берем их из конфига модели, иначе фоллбэк на токенизатор
+        model_eos = getattr(self.model.generation_config, "eos_token_id", None)
+        eos_token_id = (
+            model_eos if model_eos is not None else self.tokenizer.eos_token_id
+        )
+
+        kwargs: dict[str, tp.Any] = {
+            "max_new_tokens": cfg.max_new_tokens,
+            "pad_token_id": self.tokenizer.pad_token_id,
+            "eos_token_id": eos_token_id,
+            "num_beams": cfg.num_beams,
+            "do_sample": cfg.do_sample,
+        }
+
+        if cfg.do_sample:
+            kwargs["temperature"] = cfg.temperature_start
+            kwargs["top_p"] = cfg.top_p
+            kwargs["top_k"] = cfg.top_k
+            if "min_p" in cfg:
+                kwargs["min_p"] = cfg.min_p
+        else:
+            kwargs["temperature"] = None
+            kwargs["top_p"] = None
+            kwargs["top_k"] = None
+
+        if "repetition_penalty" in cfg:
+            kwargs["repetition_penalty"] = cfg.repetition_penalty
+
+        return kwargs
 
     # =========================================================================
     # 2. TRAINING AND OPTIMIZATION
@@ -310,21 +349,9 @@ class MorphSegModule(L.LightningModule):
         self,
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor,
-        do_sample: bool = False,
-        temperature: float = 1.0,
+        gen_kwargs: dict[str, tp.Any],
     ) -> torch.Tensor:
-        """Один проход генерации. Возвращает ТОЛЬКО новые токены."""
-        gen_kwargs: dict[str, tp.Any] = {
-            "max_new_tokens": self.model_cfg.max_tokens_val_generation,
-            "pad_token_id": self.tokenizer.pad_token_id,
-            "eos_token_id": self.tokenizer.eos_token_id,
-            "num_beams": 1,
-            "do_sample": do_sample,
-        }
-        if do_sample:
-            gen_kwargs["temperature"] = temperature
-            gen_kwargs["top_p"] = 0.9
-
+        """Один проход generate(). Возвращает ТОЛЬКО новые токены."""
         generated_ids = self.model.generate(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -349,26 +376,13 @@ class MorphSegModule(L.LightningModule):
         batch: dict[str, tp.Any],
         max_retries: int = 2,
     ) -> list[str]:
-        """Генерация с ретраями для примеров, где не удалось восстановить слово.
-
-        Алгоритм:
-            1. Жадная генерация для всего батча.
-            2. Для примеров, где reconstruction не удался, — ретрай с семплингом
-               (температура растёт с номером попытки).
-            3. Если ретрай дал корректную реконструкцию — фиксируем её и
-               больше не трогаем этот пример. Если нет — сохраняем результат
-               последней попытки (как и раньше), но уже не перезатираем
-               корректную реконструкцию из предыдущих итераций.
-
-        Returns:
-            Список предсказаний той же длины, что и батч.
-        """
         input_ids = batch["input_ids"]
         attention_mask = batch["attention_mask"]
         words: list[str] = batch["word"]
 
-        # --- попытка 1: жадная генерация ---
-        gen_ids = self._generate_forward(input_ids, attention_mask, do_sample=False)
+        gen_ids = self._generate_forward(
+            input_ids, attention_mask, self._build_gen_kwargs("base")
+        )
         final_preds = self._decode_and_clean(gen_ids)
 
         recon_ok = [
@@ -377,49 +391,38 @@ class MorphSegModule(L.LightningModule):
         needs_retry_idx = [i for i, ok in enumerate(recon_ok) if not ok]
         n_initial_fail = len(needs_retry_idx)
 
-        retries = 0
-        while needs_retry_idx and retries < max_retries:
-            retries += 1
+        if needs_retry_idx:
+            retry_cfg = self.gen_cfg.retry
+            retry_kwargs = self._build_gen_kwargs("retry")
+            retries = 0
 
-            retry_inputs = input_ids[needs_retry_idx]
-            retry_masks = attention_mask[needs_retry_idx]
+            while needs_retry_idx and retries < max_retries:
+                retries += 1
 
-            retry_gen_ids = self.model.generate(
-                input_ids=retry_inputs,
-                attention_mask=retry_masks,
-                max_new_tokens=self.model_cfg.max_tokens_val_generation,
-                pad_token_id=self.tokenizer.pad_token_id,
-                eos_token_id=self.tokenizer.eos_token_id,
-                num_beams=1,
-                do_sample=True,
-                temperature=0.2 + 0.1 * retries,
-                top_p=0.9,
-            )
-            retry_preds = self._decode_and_clean(
-                retry_gen_ids[:, retry_inputs.shape[1] :]
-            )
+                retry_inputs = input_ids[needs_retry_idx]
+                retry_masks = attention_mask[needs_retry_idx]
 
-            new_needs_retry: list[int] = []
-            for local_idx, global_idx in enumerate(needs_retry_idx):
-                new_pred = retry_preds[local_idx]
-                new_ok = self._check_reconstruction(new_pred, words[global_idx])
+                retry_kwargs["temperature"] = (
+                    retry_cfg.temperature_start
+                    + retry_cfg.temperature_step * (retries - 1)
+                )
 
-                if new_ok:
-                    # Успешная реконструкция — фиксируем.
-                    final_preds[global_idx] = new_pred
-                elif retries == max_retries:
-                    # Последняя попытка и она не удалась — сохраняем как есть,
-                    # чтобы было что анализировать (иначе останется жадный ответ).
-                    final_preds[global_idx] = new_pred
-                else:
-                    # Ещё будут попытки — не трогаем текущий результат,
-                    # попробуем ещё раз с другой температурой.
-                    new_needs_retry.append(global_idx)
+                retry_gen_ids = self._generate_forward(
+                    retry_inputs, retry_masks, retry_kwargs
+                )
+                retry_preds = self._decode_and_clean(retry_gen_ids)
 
-            needs_retry_idx = new_needs_retry
+                new_needs_retry: list[int] = []
+                for local_idx, global_idx in enumerate(needs_retry_idx):
+                    new_pred = retry_preds[local_idx]
+                    if self._check_reconstruction(new_pred, words[global_idx]):
+                        final_preds[global_idx] = new_pred
+                    else:
+                        new_needs_retry.append(global_idx)
 
-        n_final_fail = len(needs_retry_idx)
-        if n_initial_fail > 0:
+                needs_retry_idx = new_needs_retry
+
+            n_final_fail = len(needs_retry_idx)
             logger.debug(
                 "[retry] batch=%d, initial_recon_fail=%d, used_retries=%d, "
                 "still_failing=%d, fixed=%d",

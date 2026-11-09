@@ -19,7 +19,7 @@ This will automatically install the necessary packages for both training and tes
 To verify that the pipeline is functioning correctly, execute the command below:
 
 ```bash
-./scripts/smoke_run.sh
+./scripts/run/smoke.sh
 ```
 
 If the script complete successfully, the pipeline is operational and ready for further experiments.
