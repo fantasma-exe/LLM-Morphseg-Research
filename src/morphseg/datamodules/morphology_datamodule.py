@@ -26,14 +26,16 @@ from collections.abc import Callable
 from functools import partial
 from typing import Any, Literal
 
+import unicodedata
 import hydra
+import json
 import pytorch_lightning as L
 from datasets import Dataset, DatasetDict, load_dataset, load_from_disk
 from omegaconf import DictConfig
 from torch.utils.data import DataLoader
 from transformers import PreTrainedTokenizer
 
-from morphseg.utils import dictconfig_to_dict, get_datamodule_hash
+from morphseg.utils import dictconfig_to_dict, get_datamodule_hash, parse_txt_line
 
 ReasoningMode = Literal["none", "from_dataset"]
 PaddingSide = Literal["left", "right"]
@@ -55,10 +57,11 @@ class MorphologyDataModule(L.LightningDataModule):
         train_collator_cfg: DictConfig,
         val_collator_cfg: DictConfig,
         data_sizes: DictConfig | None = None,
+        train_sampler: DictConfig | None = None,
         reasoning_mode: ReasoningMode = "none",
         reasoning_field: str = "reasoning",
         reasoning_format: str = "{reasoning}\n</think>\n\n{answer}",
-        logic_version: str = "v1_chatml",
+        logic_version: str = "v2",
         log_examples: bool = True,
         map_batch_size: int = 500,
     ) -> None:
@@ -109,15 +112,26 @@ class MorphologyDataModule(L.LightningDataModule):
         # --------------------------------------------------------------
         self.cache_id: str = get_datamodule_hash(
             self.data_files,
-            tokenizer.name_or_path,
-            self.user_prompt,
-            self.logic_version,
-            self.system_prompt or "",
-            self.reasoning_mode,
-            self.data_sizes,
+            tokenizer=tokenizer.name_or_path,
+            template=self.user_prompt,
+            logic_version=self.logic_version,
+            system_prompt=self.system_prompt or "",
+            few_shot=self.few_shot,
+            reasoning_mode=self.reasoning_mode,
+            reasoning_field=self.reasoning_field,
+            reasoning_format=self.reasoning_format,
+            data_sizes=self.data_sizes,
         )
 
         self.cache_dir: str = os.path.join(cache_dir, self.cache_id)
+        self.tags_cache_path: str = os.path.join(
+            self.cache_dir, "valid_tags_by_lang.json"
+        )
+        self.valid_tags_by_lang: dict[str, set[str]] = {}
+
+        self.train_sampler_cfg: DictConfig | None = train_sampler
+        self.train_langs_path: str = os.path.join(self.cache_dir, "train_langs.json")
+        self.train_langs: list[str] = []
 
         self.train_collator = hydra.utils.instantiate(
             train_collator_cfg, tokenizer=self.tokenizer
@@ -129,6 +143,24 @@ class MorphologyDataModule(L.LightningDataModule):
     # ================================================================== #
     #                       ТОКЕНИЗАТОР: ОБЁРТКИ                         #
     # ================================================================== #
+    @staticmethod
+    def _sort_by_input_length(ds: Dataset) -> Dataset:
+        """Сортирует датасет по длине input_ids (по возрастанию) для минимизации паддинга."""
+        lengths = [len(ids) for ids in ds["input_ids"]]
+        order = sorted(range(len(lengths)), key=lengths.__getitem__)
+        return ds.select(order)
+
+    @staticmethod
+    def _extract_tags_from_outputs(outputs: list[str]) -> set[str]:
+        tags: set[str] = set()
+        for out in outputs:
+            for part in out.split("/"):
+                if ":" in part:
+                    _, tag = part.rsplit(":", 1)
+                    tag = tag.strip()
+                    if tag:
+                        tags.add(tag)
+        return tags
 
     @staticmethod
     def _to_id_list(encoded: Any) -> list[int]:
@@ -174,10 +206,21 @@ class MorphologyDataModule(L.LightningDataModule):
     #                     ФОРМИРОВАНИЕ СООБЩЕНИЙ                         #
     # ================================================================== #
 
+    def _format_prompt(self, word: str, lang: str = "") -> str:
+        """Безопасное форматирование: подставляет только те поля, которые есть в шаблоне."""
+        spaced_word = " ".join(list(word))
+        # Python str.format проигнорирует лишние kwargs, которых нет в строке шаблона!
+        return self.user_prompt.format(
+            word=word,
+            lang=lang,
+            spaced_word=spaced_word,
+        )
+
     def _build_user_content(self, example: dict[str, Any]) -> str:
-        """Собирает содержимое user-сообщения: шаблон + слово."""
+        """Собирает содержимое user-сообщения: шаблон + слово (+ язык / буквы)."""
         word = example["input"].strip()
-        return self.user_prompt.format(word=word)
+        lang = example.get("lang", "").strip()
+        return self._format_prompt(word=word, lang=lang)
 
     def _build_assistant_content(self, example: dict[str, Any]) -> str:
         """Собирает содержимое assistant-сообщения.
@@ -202,23 +245,18 @@ class MorphologyDataModule(L.LightningDataModule):
         example: dict[str, Any],
         with_assistant: bool,
     ) -> list[dict[str, str]]:
-        """Собирает список сообщений в формате ChatML.
-
-        Args:
-            example: пример датасета.
-            with_assistant: добавлять ли реплику ассистента.
-                True — для train / val_loss, False — для генерации.
-        """
         messages: list[dict[str, str]] = []
+        example_lang: str = example.get("lang", "").strip()
 
         if self.system_prompt:
             messages.append({"role": "system", "content": self.system_prompt})
 
         for shot in self.few_shot:
+            shot_lang = shot.get("lang", example_lang)
             messages.append(
                 {
                     "role": "user",
-                    "content": self.user_prompt.format(word=shot["word"]),
+                    "content": self._format_prompt(word=shot["word"], lang=shot_lang),
                 }
             )
             messages.append(
@@ -349,6 +387,7 @@ class MorphologyDataModule(L.LightningDataModule):
         attention_mask_batch: list[list[int]] = []
         targets_batch: list[str] = []
         words_batch: list[str] = []
+        langs_batch: list[str] = []
 
         for i in range(batch_size):
             example = {key: values[i] for key, values in examples.items()}
@@ -369,13 +408,15 @@ class MorphologyDataModule(L.LightningDataModule):
             input_ids_batch.append(list(prompt_ids))
             attention_mask_batch.append([1] * len(prompt_ids))
             targets_batch.append(example["output"].strip())
-            words_batch.append(example["input"].lstrip())
+            words_batch.append(example["input"].strip())
+            langs_batch.append((example.get("lang") or "default").strip())
 
         return {
             "input_ids": input_ids_batch,
             "attention_mask": attention_mask_batch,
             "target": targets_batch,
             "word": words_batch,
+            "lang": langs_batch,
         }
 
     # ================================================================== #
@@ -507,37 +548,21 @@ class MorphologyDataModule(L.LightningDataModule):
     # ================================================================== #
 
     @staticmethod
-    def _load_txt_split(path: str) -> Dataset:
-        """Загружает .txt со строками вида ``input<TAB>output``.
-
-        Разделитель — таб (как в примере ``цветочувствительность\tцвет:ROOT/...``);
-        на всякий случай поддерживается и разделение по первому пробельному
-        символу, если таба в строке нет.
-
-        Пустые строки и строки, начинающиеся с ``#``, пропускаются.
-        """
+    def _load_txt_split(path: str, lang: str = "") -> Dataset:
+        """Загружает .txt со строками вида ``input<TAB>output`` и проставляет lang."""
         inputs: list[str] = []
         outputs: list[str] = []
+        langs: list[str] = []
 
         with open(path, encoding="utf-8") as f:
             for lineno, raw in enumerate(f, 1):
-                line = raw.rstrip("\n")
+                line = raw.strip()
                 if not line or line.lstrip().startswith("#"):
                     continue
 
-                if "\t" in line:
-                    word, morph = line.split("\t", 1)
-                else:
-                    parts = line.split(None, 1)
-                    if len(parts) < 2:
-                        raise ValueError(
-                            f"[{path}:{lineno}] не удалось распарсить строку "
-                            f"(нет разделителя): {line!r}"
-                        )
-                    word, morph = parts
-
-                word = word.strip()
-                morph = morph.strip()
+                row_lang, word, morph = parse_txt_line(line, default_lang=lang)
+                word = unicodedata.normalize("NFC", word.strip())
+                morph = unicodedata.normalize("NFC", morph.strip())
                 if not word or not morph:
                     raise ValueError(
                         f"[{path}:{lineno}] пустое поле input/output: {line!r}"
@@ -545,43 +570,131 @@ class MorphologyDataModule(L.LightningDataModule):
 
                 inputs.append(word)
                 outputs.append(morph)
+                langs.append(row_lang)
 
-        logger.info("[DATA] loaded txt split: %s (n=%d)", path, len(inputs))
-        return Dataset.from_dict({"input": inputs, "output": outputs})
+        logger.info(
+            "[DATA] loaded txt split: %s (n=%d, unique_langs=%d)",
+            path,
+            len(inputs),
+            len(set(langs)),
+        )
+        return Dataset.from_dict({"input": inputs, "output": outputs, "lang": langs})
 
-    def _load_raw_dataset(self, data_files: dict[str, str]) -> DatasetDict:
-        """Загружает сырой датасет из jsonl/json и/или txt.
+    def _load_single_source(
+        self, spec: str | dict[str, Any], split_name: str
+    ) -> Dataset:
+        """Загружает один источник данных (из строки-пути или словаря с параметрами).
 
-        Формат каждого сплита определяется по расширению файла:
-            * ``.jsonl`` / ``.json`` → через ``load_dataset("json", ...)``;
-            * ``.txt``               → построчный парсинг ``input<TAB>output``.
-
-        Возвращает ``DatasetDict`` с теми же именами сплитов, что и ключи
-        ``data_files`` (обычно ``train`` / ``val`` / ``test``).
+        Поддерживаемые ключи в spec (если dict):
+            * path (str)               — путь к файлу (.txt / .json / .jsonl)
+            * lang (str, default="")   — тег языка для подстановки в {lang}
+            * max_samples (int | None) — ограничить число примеров (для replay buffer)
+            * upsample (int, default=1)— во сколько раз повторить датасет
+            * seed (int, default=42)   — сид для перемешивания при max_samples
         """
+        from datasets import concatenate_datasets
+
+        if isinstance(spec, str):
+            path = spec
+            lang = ""
+            max_samples = None
+            upsample = 1
+            seed = 42
+        elif isinstance(spec, dict):
+            path = spec["path"]
+            lang = str(spec.get("lang", ""))
+            max_samples = spec.get("max_samples", None)
+            upsample = int(spec.get("upsample", 1))
+            seed = int(spec.get("seed", 42))
+        else:
+            raise TypeError(f"[DATA] Unsupported data_paths spec type: {type(spec)}")
+
+        if not os.path.exists(path):
+            raise FileNotFoundError(
+                f"[DATA] split '{split_name}': file not found: {path}"
+            )
+
+        lower = path.lower()
+        if lower.endswith((".jsonl", ".json")):
+            ds = load_dataset("json", data_files=path, split="train")
+            if "lang" not in ds.column_names:
+                ds = ds.add_column("lang", [lang] * len(ds))
+        elif lower.endswith(".txt") or "." not in os.path.basename(lower):
+            ds = self._load_txt_split(path, lang=lang)
+        else:
+            raise ValueError(
+                f"[DATA] split '{split_name}': file not json or text: {path}"
+            )
+
+        if split_name == "train":
+            for row_lang, out in zip(ds["lang"], ds["output"]):
+                norm_lang = (row_lang or "default").strip() or "default"
+                tags = self._extract_tags_from_outputs([out])
+                self.valid_tags_by_lang.setdefault(norm_lang, set()).update(tags)
+
+            logger.info(
+                "[DATA] collected tags from %s for %d langs",
+                path,
+                len(self.valid_tags_by_lang),
+            )
+
+        # 1. Subsampling (например, берем 2000 примеров из source языка для replay)
+        if max_samples is not None:
+            max_samples = int(max_samples)
+            if max_samples < len(ds):
+                logger.info(
+                    "[DATA] '%s' (%s): subsampling %d -> %d examples",
+                    split_name,
+                    path,
+                    len(ds),
+                    max_samples,
+                )
+                ds = ds.shuffle(seed=seed).select(range(max_samples))
+
+        # 2. Upsampling (повторяем малый язык N раз)
+        if upsample > 1:
+            logger.info(
+                "[DATA] '%s' (%s): upsampling x%d (%d -> %d examples)",
+                split_name,
+                path,
+                upsample,
+                len(ds),
+                len(ds) * upsample,
+            )
+            ds = concatenate_datasets([ds] * upsample)
+
+        return ds
+
+    def _load_raw_dataset(self, data_files: dict[str, Any]) -> DatasetDict:
+        """Загружает сырой датасет. Поддерживает как одиночные пути, так и списки миксов."""
+        from datasets import concatenate_datasets
+
         splits: dict[str, Dataset] = {}
 
-        for split_name, path in data_files.items():
-            if not os.path.exists(path):
-                raise FileNotFoundError(
-                    f"[DATA] split '{split_name}': file not found: {path}"
-                )
+        for split_name, spec in data_files.items():
+            if spec is None:
+                continue
 
-            lower = path.lower()
-            if lower.endswith(".txt"):
-                splits[split_name] = self._load_txt_split(path)
-            elif lower.endswith((".jsonl", ".json")):
-                # load_dataset("json", ...) вернёт DatasetDict с именем "train"
-                # для одного файла; берём единственный сплит.
-                ds = load_dataset("json", data_files=path, split="train")
-                splits[split_name] = ds
+            if isinstance(spec, list):
+                # Если передан список источников — загружаем каждый и конкатенируем
+                datasets_list = [
+                    self._load_single_source(item, split_name) for item in spec
+                ]
+                combined = concatenate_datasets(datasets_list)
+                # Перемешиваем объединенный сплит (особенно важно для train микса)
+                if split_name == "train":
+                    combined = combined.shuffle(seed=42)
+                logger.info(
+                    "[DATA] split '%s': combined %d sources -> total %d examples",
+                    split_name,
+                    len(datasets_list),
+                    len(combined),
+                )
+                splits[split_name] = combined
             else:
-                raise ValueError(
-                    f"[DATA] split '{split_name}': неизвестное расширение файла "
-                    f"{path!r}. Поддерживаются: .jsonl, .json, .txt"
-                )
+                splits[split_name] = self._load_single_source(spec, split_name)
 
-        return DatasetDict(splits)
+        return DatasetDict(splits)  # type: ignore
 
     def _subset(self, dataset: Any, split_name: str) -> Any:
         """Возвращает подвыборку датасета согласно self.data_sizes."""
@@ -634,7 +747,11 @@ class MorphologyDataModule(L.LightningDataModule):
         logger.info("[DATA] prepare_data() started. cache_dir=%s", self.cache_dir)
         logger.info("[DATA] RSS at start: %.2f GB", self._rss_gb())
 
-        if os.path.exists(self.cache_dir):
+        if (
+            os.path.exists(self.cache_dir)
+            and os.path.exists(self.tags_cache_path)
+            and os.path.exists(self.train_langs_path)
+        ):
             logger.info(
                 "[DATA] cache dir exists: %s — skip tokenization.", self.cache_dir
             )
@@ -715,16 +832,31 @@ class MorphologyDataModule(L.LightningDataModule):
             self._rss_gb(),
         )
 
+        splits_to_save = {
+            "train": train_dataset,
+            "val_loss": val_loss_dataset,
+            "val_gen": val_gen_dataset,
+        }
+
+        if "test" in raw_dataset:
+            test_raw = self._subset(raw_dataset["test"], "test")
+            test_gen_dataset = self._tokenize_dataset_manual(
+                test_raw,
+                self._tokenize_validation,
+                desc="test_gen",
+                batch_size=self.map_batch_size,
+            )
+            splits_to_save["test_gen"] = test_gen_dataset
+            logger.info(
+                "[DATA] test_gen tokenized (n=%d). RSS=%.2f GB",
+                len(test_gen_dataset),
+                self._rss_gb(),
+            )
+
         # ------------------------------------------------------------------
         # 5. Сохранение на диск
         # ------------------------------------------------------------------
-        tokenized_dataset = DatasetDict(
-            {
-                "train": train_dataset,
-                "val_loss": val_loss_dataset,
-                "val_gen": val_gen_dataset,
-            }
-        )
+        tokenized_dataset = DatasetDict(splits_to_save)  # type: ignore
 
         logger.info(
             "[DATA] saving tokenized dataset to %s ... RSS=%.2f GB",
@@ -739,26 +871,52 @@ class MorphologyDataModule(L.LightningDataModule):
             self._rss_gb(),
         )
 
+        with open(self.train_langs_path, "w", encoding="utf-8") as f:
+            json.dump(list(train_raw["lang"]), f, ensure_ascii=False)
+
+        with open(self.tags_cache_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {k: sorted(v) for k, v in self.valid_tags_by_lang.items()},
+                f,
+                ensure_ascii=False,
+                indent=2,
+            )
+        logger.info("[DATA] saved valid_tags_by_lang to %s", self.tags_cache_path)
+
         logger.info(
             "[DATA] prepare_data() done in %.2f sec total.",
             time.perf_counter() - t_start,
         )
 
     def setup(self, stage: str | None = None) -> None:
-        """Загружает кэш и раскладывает датасеты по сплитам."""
         tokenized_dataset = load_from_disk(self.cache_dir)
 
+        if os.path.exists(self.tags_cache_path):
+            with open(self.tags_cache_path, encoding="utf-8") as f:
+                raw_tags = json.load(f)
+            if isinstance(raw_tags, dict):
+                self.valid_tags_by_lang = {k: set(v) for k, v in raw_tags.items()}
+
         if stage in ("fit", None):
+            if os.path.exists(self.train_langs_path):
+                with open(self.train_langs_path, encoding="utf-8") as f:
+                    self.train_langs = json.load(f)
+
             self.train_ds = tokenized_dataset["train"]
             self.val_loss_ds = tokenized_dataset["val_loss"]
-            self.val_gen_ds = tokenized_dataset["val_gen"]
+            self.val_gen_ds = self._sort_by_input_length(tokenized_dataset["val_gen"])  # type:ignore
 
             if self.log_examples:
                 self._log_example("train", self.train_ds[0])
                 self._log_example("val_gen", self.val_gen_ds[0])
 
-        if stage in ("test", "predict"):
-            self.test_ds = tokenized_dataset["val_gen"]
+        if stage in ("test", "predict", None):
+            test_split = (
+                tokenized_dataset["test_gen"]
+                if "test_gen" in tokenized_dataset
+                else tokenized_dataset["val_gen"]
+            )
+            self.test_ds = self._sort_by_input_length(test_split)  # type:ignore
 
             if self.log_examples:
                 self._log_example("test", self.test_ds[0])
@@ -787,11 +945,26 @@ class MorphologyDataModule(L.LightningDataModule):
         )
 
     def train_dataloader(self) -> DataLoader:
+        cfg = dict(self.train_cfg)
+        logger.info(f"[SAMPLER] {self.train_sampler_cfg}")
+        if self.train_sampler_cfg is not None:
+            if not self.train_langs:
+                raise RuntimeError(
+                    f"train_sampler_cfg is set, but {self.train_langs_path} not found. "
+                    "Clear cache or re-run prepare_data()."
+                )
+            sampler = hydra.utils.instantiate(
+                self.train_sampler_cfg,
+                langs=self.train_langs,
+            )
+            cfg["shuffle"] = False
+            cfg["sampler"] = sampler
+
         return self._make_loader(
             self.train_ds,
             self.train_collator,
             padding_side="right",
-            cfg=self.train_cfg,
+            cfg=cfg,
         )
 
     def val_dataloader(self) -> list[DataLoader]:
@@ -800,7 +973,10 @@ class MorphologyDataModule(L.LightningDataModule):
             self.val_loss_ds,
             self.train_collator,
             padding_side="right",
-            cfg=self.val_cfg,
+            cfg={
+                **self.val_cfg,
+                "batch_size": min(4, self.val_cfg.get("batch_size", 4)),
+            },
         )
         gen_dl = self._make_loader(
             self.val_gen_ds,

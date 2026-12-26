@@ -30,12 +30,10 @@ cluster_results/
 scripts/*
 tools/
 /model/
-data/
 logs/
-tikhonov.zip
 outputs/
 *.ptk
 *.txt
 
-#exclude
+# Exclude
 !scripts/run/smoke.sh

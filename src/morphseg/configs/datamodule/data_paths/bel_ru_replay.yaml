@@ -1,0 +1,14 @@
+train:
+  - path: data/morphodict/morphodict-bel/1/train.txt
+    lang: "bel"
+    upsample: 1
+  - path: data/morphodict/morphodict-k/1/train.txt
+    lang: "ru"
+    max_samples: 2500
+
+val:
+  - path: data/morphodict/morphodict-bel/1/test.txt
+    lang: "bel"
+  - path: data/morphodict/morphodict-k/1/test.txt
+    lang: "ru"
+    max_samples: 1000

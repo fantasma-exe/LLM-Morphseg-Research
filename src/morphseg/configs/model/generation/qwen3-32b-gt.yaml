@@ -1,10 +1,10 @@
 base:
-  max_new_tokens: null
+  max_new_tokens: 128
   num_beams: 1
   do_sample: false
 
 retry:
-  max_new_tokens: null
+  max_new_tokens: 128
   num_beams: 1
   do_sample: true
   temperature_start: 0.7

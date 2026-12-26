@@ -1,0 +1,13 @@
+train:
+  - path: data/morphodict/morphodict-bel/1/train.txt
+    lang: "белорусский [bel]"
+    upsample: 2
+  - path: data/morphodict/morphodict-k/1/train.txt
+    lang: "русский [ru]"
+    upsample: 1
+
+val:
+  - path: data/morphodict/morphodict-bel/1/test.txt
+    lang: "белорусский [bel]"
+  - path: data/morphodict/morphodict-k/1/test.txt
+    lang: "русский [ru]"

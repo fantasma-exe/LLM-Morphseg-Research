@@ -1,0 +1,8 @@
+user: |
+  Слово: {word} ({spaced_word})
+  Разбор:
+
+system: |
+  You are a linguistic expert. 
+  Segment the word into morphemes strictly following the format 'morpheme:TYPE/morpheme:TYPE'. 
+  Output ONLY the segmentation.

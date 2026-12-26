@@ -1,0 +1,8 @@
+train: 
+  path: data/private/multi18-roots/1/train_sub.txt
+
+val: 
+  path: data/private/multi18-roots/1/val.txt
+    
+test: 
+  path: data/private/multi18-roots/1/test.txt

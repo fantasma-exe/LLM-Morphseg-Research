@@ -1,0 +1,4 @@
+_target_: morphseg.datamodules.TemperatureLanguageSampler
+alpha: 0.5
+num_samples: 120000
+replacement: true

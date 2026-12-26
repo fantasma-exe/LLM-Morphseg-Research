@@ -82,12 +82,23 @@ def decide_stage_action(
     return StageAction.START, None
 
 
-def resolve_stage_ckpt(stage: dict) -> str:
-    """Best available checkpoint of a finished stage (best > last)."""
-    ckpt = stage.get("best_ckpt") or stage.get("last_ckpt")
+def resolve_stage_ckpt(
+    stage: dict,
+    prefer: tp.Literal["best", "last"] = "best",
+) -> str:
+    """Resolve checkpoint of a finished stage ('best' > 'last', or strictly 'last')."""
+    if prefer == "last":
+        ckpt = stage.get("last_ckpt")
+    elif prefer == "best":
+        ckpt = stage.get("best_ckpt") or stage.get("last_ckpt")
+    else:
+        raise ValueError(
+            f"Unknown ckpt preference: {prefer!r}. Expected 'best' or 'last'."
+        )
+
     if not ckpt or not Path(ckpt).exists():
         raise RuntimeError(
-            f"Stage has no usable checkpoint: "
+            f"Stage has no usable checkpoint (prefer={prefer!r}): "
             f"best={stage.get('best_ckpt')!r}, last={stage.get('last_ckpt')!r}"
         )
     return ckpt

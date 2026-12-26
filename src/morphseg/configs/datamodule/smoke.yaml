@@ -5,6 +5,7 @@ defaults:
 data_paths:
   train: data/dirty-oov/ru/tikhonov/smoke_train.jsonl
   val: data/dirty-oov/ru/tikhonov/smoke_val.jsonl
+  test: data/dirty-oov/ru/tikhonov/smoke_val.jsonl
 
 train_dataloader_cfg:
   batch_size: 8
