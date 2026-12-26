@@ -34,6 +34,7 @@ logs/
 outputs/
 *.ptk
 *.txt
+data/
 
 # Exclude
 !scripts/run/smoke.sh
