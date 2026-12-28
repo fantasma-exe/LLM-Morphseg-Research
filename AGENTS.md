@@ -2,6 +2,8 @@
 
 The project layout, directory roles, and data flow are documented in [`docs/architecture.md`](docs/architecture.md). Read the relevant section when working with code, configuration, or results, and verify it against the current implementation.
 
+The research trajectory, confirmed results, and evidence gaps are summarized in [`docs/research/overview.md`](docs/research/overview.md). Read it when planning experiments or interpreting results.
+
 ## Environments and execution
 
 - Regular experiments run on the cluster. The owner edits locally, synchronizes the project, runs shell scripts on the cluster, and pulls results back for local analysis.
