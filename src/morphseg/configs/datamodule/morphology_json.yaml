@@ -1,12 +1,10 @@
 defaults:
   - prompt: base_tikhonov
+  - data_paths: base
+  - optional train_sampler: null 
   - _self_
 
 _target_: morphseg.datamodules.MorphologyDataModule
-
-data_paths:
-  train: data/soft-clean-oov/ru/tikhonov/train.jsonl
-  val: data/soft-clean-oov/ru/tikhonov/val.jsonl
 
 cache_dir: .cache/tokenized
 
@@ -22,14 +20,14 @@ map_batch_size: 200
 train_dataloader_cfg:
   batch_size: 4
   shuffle: true
-  num_workers: 11
+  num_workers: 4
   pin_memory: true
   persistent_workers: true
 
 val_dataloader_cfg:
-  batch_size: 4
+  batch_size: 32
   shuffle: false
-  num_workers: 11
+  num_workers: 4
   pin_memory: true
   persistent_workers: true
 
@@ -45,4 +43,4 @@ train_collator_cfg:
   label_pad_token_id: -100
   return_tensors: "pt"
 
-logic_version: v1_chatml
+logic_version: v2_nfc

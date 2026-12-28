@@ -7,6 +7,7 @@ from .utils import (
     load_checkpoint_path,
     load_json,
     save_run_info,
+    parse_txt_line,
 )
 
 __all__ = [
@@ -17,5 +18,6 @@ __all__ = [
     "get_device",
     "load_checkpoint_path",
     "load_json",
+    "parse_txt_line",
     "save_run_info",
 ]

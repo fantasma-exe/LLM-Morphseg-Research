@@ -3,6 +3,7 @@ import gc
 import json
 import logging
 import os
+import unicodedata
 import typing as tp
 
 import hydra
@@ -11,7 +12,12 @@ import torch
 from omegaconf import DictConfig
 from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
 from torch.optim import Optimizer
-from transformers import AutoModelForCausalLM, BitsAndBytesConfig, PreTrainedTokenizer
+from transformers import (
+    AutoConfig,
+    AutoModelForCausalLM,
+    BitsAndBytesConfig,
+    PreTrainedTokenizer,
+)
 
 from morphseg.utils import MorphemeMetrics, dictconfig_to_dict
 
@@ -38,6 +44,7 @@ class MorphSegModule(L.LightningModule):
         save_path: str | None = None,
     ) -> None:
         super().__init__()
+        self.strict_loading = False
 
         self.model_cfg = copy.deepcopy(model_cfg)
         self.log_cfg = log_cfg
@@ -61,7 +68,7 @@ class MorphSegModule(L.LightningModule):
             "use_quantization", False
         ):
             quant_kwargs = dictconfig_to_dict(quantization_cfg)
-            quant_kwargs.pop("enabled", None)
+            quant_kwargs.pop("use_quantization", None)
 
             if "bnb_4bit_compute_dtype" in quant_kwargs:
                 quant_kwargs["bnb_4bit_compute_dtype"] = dtype_map[
@@ -70,41 +77,85 @@ class MorphSegModule(L.LightningModule):
 
             bnb_cfg = BitsAndBytesConfig(**quant_kwargs)
 
-        self.model = AutoModelForCausalLM.from_pretrained(
+        attn_impl = self.model_cfg.get("attn_implementation", "sdpa")
+        hf_cfg = AutoConfig.from_pretrained(
+            self.model_cfg.model_name,
+            trust_remote_code=self.model_cfg.trust_remote_code,
+            local_files_only=True,
+        )
+        model_type = getattr(hf_cfg, "model_type", "")
+        self._needs_token_type_ids = model_type in ("gemma3", "gemma3_text")
+
+        if model_type == "gemma3":
+            from transformers import Gemma3ForConditionalGeneration
+
+            model_cls = Gemma3ForConditionalGeneration
+        else:
+            model_cls = AutoModelForCausalLM
+
+        self.model, loading_info = model_cls.from_pretrained(
             pretrained_model_name_or_path=self.model_cfg.model_name,
             quantization_config=bnb_cfg,
             trust_remote_code=self.model_cfg.trust_remote_code,
             dtype=torch_dtype,
             local_files_only=True,
             use_safetensors=True,
+            attn_implementation=attn_impl,
+            output_loading_info=True,
+        )  # type: ignore
+        missing_keys = sorted(
+            k for k in loading_info.get("missing_keys", []) if k != "lm_head.weight"
         )
+        if missing_keys:
+            raise RuntimeError(
+                f"При загрузке {self.model_cfg.model_name} ({model_cls.__name__}) "
+                f"не загрузились {len(missing_keys)} весов: {missing_keys[:10]}"
+            )
 
         if bnb_cfg is not None:
             self.model = prepare_model_for_kbit_training(
                 self.model,
                 use_gradient_checkpointing=self.model_cfg.get(
-                    "use_grad_checkpointing", False
+                    "use_grad_checkpointing", True
                 ),
             )
 
         lora = LoraConfig(**self.lora_cfg)
         self.model = get_peft_model(self.model, lora)
 
-        if bnb_cfg is None and self.model_cfg.get("use_grad_checkpointing", False):
-            self.model.gradient_checkpointing_enable()  # type: ignore
+        if bnb_cfg is None and self.model_cfg.get("use_grad_checkpointing", True):
+            self.model.config.use_cache = False  # type: ignore
+            if hasattr(self.model.config, "text_config"):
+                self.model.config.text_config.use_cache = False  # type: ignore
+            self.model.gradient_checkpointing_enable(
+                gradient_checkpointing_kwargs={"use_reentrant": False}  # type: ignore
+            )
             if hasattr(self.model, "enable_input_require_grads"):
                 self.model.enable_input_require_grads()  # type: ignore
+        logger.info(
+            "[MODEL] gradient_checkpointing=%s, use_cache=%s",
+            getattr(self.model, "is_gradient_checkpointing", False),
+            getattr(self.model.config, "use_cache", None),
+        )
 
         if ckpt_path is not None:
             ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-            missing, unexpected = self.load_state_dict(ckpt["state_dict"], strict=False)
+            sd = ckpt["state_dict"]
+            missing, unexpected = self.load_state_dict(sd, strict=False)
+            loaded = len(sd) - len(unexpected)
             logger.info(
-                "Loaded ckpt %s: missing=%d, unexpected=%d. Unexpected keys (first 50): %s",
+                "Loaded ckpt %s: loaded=%d, missing=%d, unexpected=%d. Unexpected (first 20): %s",
                 ckpt_path,
+                loaded,
                 len(missing),
                 len(unexpected),
-                unexpected[: min(50, len(unexpected))],
+                unexpected[:20],
             )
+            if loaded == 0:
+                raise RuntimeError(
+                    f"Из чекпоинта {ckpt_path} не загрузилось ни одного веса! "
+                    f"Проверь совпадение ключей state_dict."
+                )
 
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
@@ -114,11 +165,14 @@ class MorphSegModule(L.LightningModule):
         self.test_step_outputs: list[dict[str, tp.Any]] = []
 
     def forward(self, input_ids, attention_mask, labels=None) -> tp.Any:
-        return self.model(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            labels=labels,
-        )
+        kwargs: dict[str, tp.Any] = {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "labels": labels,
+        }
+        if self._needs_token_type_ids:
+            kwargs["token_type_ids"] = torch.zeros_like(input_ids)
+        return self.model(**kwargs)
 
     def on_load_checkpoint(self, checkpoint: dict[str, tp.Any]) -> None:
         sd = checkpoint["state_dict"]
@@ -131,6 +185,14 @@ class MorphSegModule(L.LightningModule):
                 )
                 or ".quant_state." in k
             )
+        }
+
+    def on_save_checkpoint(self, checkpoint: dict[str, tp.Any]) -> None:
+        trainable_keys = {
+            name for name, param in self.named_parameters() if param.requires_grad
+        }
+        checkpoint["state_dict"] = {
+            k: v for k, v in checkpoint["state_dict"].items() if k in trainable_keys
         }
 
     def _build_gen_kwargs(
@@ -153,6 +215,7 @@ class MorphSegModule(L.LightningModule):
             "eos_token_id": eos_token_id,
             "num_beams": cfg.num_beams,
             "do_sample": cfg.do_sample,
+            "use_cache": True,
         }
 
         if cfg.do_sample:
@@ -185,7 +248,7 @@ class MorphSegModule(L.LightningModule):
         loss = outputs.loss
         self.log(
             "train/loss",
-            loss.item(),
+            loss.detach(),
             prog_bar=True,
             on_step=False,
             on_epoch=True,
@@ -193,9 +256,9 @@ class MorphSegModule(L.LightningModule):
         )
         self._log_memory("train")
 
-        if self.training_step_cnt % self.model_cfg.clean_memory_every_nsteps == 0:
-            gc.collect()
-            torch.cuda.empty_cache()
+        # if self.training_step_cnt % self.model_cfg.clean_memory_every_nsteps == 0:
+        #     gc.collect()
+        #     torch.cuda.empty_cache()
 
         return loss
 
@@ -208,8 +271,10 @@ class MorphSegModule(L.LightningModule):
             self.log("grad_norm_l2", total_norm.item(), on_step=True, on_epoch=False)
 
     def configure_optimizers(self) -> tp.Any:
+        trainable_params = [p for p in self.parameters() if p.requires_grad]
         optimizer = hydra.utils.instantiate(
-            self.optimizer_cfg, params=self.parameters()
+            self.optimizer_cfg,
+            params=trainable_params,
         )
         total_steps = (
             self.trainer.max_steps
@@ -241,7 +306,7 @@ class MorphSegModule(L.LightningModule):
             )
             self.log(
                 "val_loss",
-                outputs.loss.item(),
+                outputs.loss.detach(),
                 prog_bar=True,
                 on_epoch=True,
                 batch_size=batch["input_ids"].size(0),
@@ -264,35 +329,18 @@ class MorphSegModule(L.LightningModule):
                         "preds": clean_preds,
                         "targets": batch["target"],
                         "words": batch["word"],
+                        "langs": batch.get("lang", ["default"] * len(clean_preds)),
                     }
                 )
                 self._log_memory("val", postfix="_generation")
-
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
 
     def on_validation_epoch_end(self) -> None:
         if not self.validation_step_outputs:
             return
 
-        all_preds, all_targets, all_words = self._flatten_outputs(
-            self.validation_step_outputs
-        )
-
-        metric_calculator = MorphemeMetrics()
-        metrics = metric_calculator.compute(all_preds, all_targets, all_words)
-        self.log_dict(metrics, prog_bar=True, on_step=False, on_epoch=True)
-
-        self._log_and_save_analysis(
-            mode="val",
-            words=all_words,
-            targets=all_targets,
-            preds=all_preds,
-            metrics=metrics,
-        )
-
+        self._evaluate_by_language(self.validation_step_outputs, mode="val")
         self.validation_step_outputs.clear()
+
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -305,45 +353,97 @@ class MorphSegModule(L.LightningModule):
                 "preds": clean_preds,
                 "targets": batch["target"],
                 "words": batch["word"],
+                "langs": batch.get("lang", ["default"] * len(clean_preds)),
             }
         )
 
     def on_test_epoch_end(self) -> None:
         if not self.test_step_outputs:
             return
-
-        all_preds, all_targets, all_words = self._flatten_outputs(
-            self.test_step_outputs
-        )
-
-        metric_calculator = MorphemeMetrics()
-        metrics = metric_calculator.compute(all_preds, all_targets, all_words)
-        metrics = {f"test_{k}": v for k, v in metrics.items()}
-        self.log_dict(metrics, prog_bar=True, on_step=False, on_epoch=True)
-
-        self._log_and_save_analysis(
-            mode="test",
-            words=all_words,
-            targets=all_targets,
-            preds=all_preds,
-            metrics=metrics,
-        )
-
+        self._evaluate_by_language(self.test_step_outputs, mode="test")
         self.test_step_outputs.clear()
 
     @staticmethod
     def _flatten_outputs(
         outputs: list[dict[str, tp.Any]],
-    ) -> tuple[list[str], list[str], list[str]]:
-        """Разворачивает список батчей в три плоских списка."""
+    ) -> tuple[list[str], list[str], list[str], list[str]]:
+        """Разворачивает список батчей в четыре плоских списка."""
         all_preds = [p for batch in outputs for p in batch["preds"]]
         all_targets = [t for batch in outputs for t in batch["targets"]]
         all_words = [w for batch in outputs for w in batch["words"]]
-        return all_preds, all_targets, all_words
+        all_langs = [
+            l
+            for batch in outputs
+            for l in batch.get("langs", ["default"] * len(batch["preds"]))
+        ]
+        return all_preds, all_targets, all_words, all_langs
+
+    def _evaluate_by_language(
+        self,
+        outputs: list[dict[str, tp.Any]],
+        mode: tp.Literal["val", "test"],
+    ) -> None:
+        all_preds, all_targets, all_words, all_langs = self._flatten_outputs(outputs)
+
+        unique_langs = sorted(set(all_langs))
+        per_lang_metrics: dict[str, dict[str, float]] = {}
+
+        for lang in unique_langs:
+            idx = [i for i, l in enumerate(all_langs) if l == lang]
+            l_preds = [all_preds[i] for i in idx]
+            l_targets = [all_targets[i] for i in idx]
+            l_words = [all_words[i] for i in idx]
+
+            target_tags = {
+                part.rsplit(":", 1)[1]
+                for t in l_targets
+                for part in t.split("/")
+                if ":" in part
+            }
+            eval_tags = self._get_valid_tags(lang) | target_tags
+
+            metric_calculator = MorphemeMetrics(allowed_types=eval_tags)
+            m = metric_calculator.compute(l_preds, l_targets, l_words)
+            per_lang_metrics[lang] = m
+
+            short_lang: str = (
+                lang.split("[")[-1].rstrip("]") if "[" in lang else (lang or "default")
+            )
+
+            prefixed_m = {f"{mode}_{short_lang}_{k}": v for k, v in m.items()}
+            self.log_dict(prefixed_m, prog_bar=False, on_step=False, on_epoch=True)
+
+            self._log_and_save_analysis(
+                mode=f"{mode}_{short_lang}",
+                words=l_words,
+                targets=l_targets,
+                preds=l_preds,
+                metrics=m,
+                lang=lang,
+            )
+
+        if per_lang_metrics:
+            all_keys = sorted({k for m in per_lang_metrics.values() for k in m})
+            macro_metrics = {}
+            for k in all_keys:
+                vals = [m[k] for m in per_lang_metrics.values() if k in m]
+                macro_metrics[f"{mode}_macro_{k}"] = sum(vals) / len(vals)
+            self.log_dict(macro_metrics, prog_bar=False, on_step=False, on_epoch=True)
 
     # =========================================================================
     # 4. RETRY GENERATION AND MECHANISM
     # =========================================================================
+
+    def _get_valid_tags(self, lang: str | None = None) -> set[str]:
+        dm = (
+            getattr(self.trainer, "datamodule", None)
+            if self._trainer is not None
+            else None
+        )
+        tags_map: dict[str, set[str]] = getattr(dm, "valid_tags_by_lang", {}) or {}
+        if lang is not None and lang in tags_map:
+            return tags_map[lang]
+        return self.VALID_TAGS
 
     def _generate_forward(
         self,
@@ -364,12 +464,31 @@ class MorphSegModule(L.LightningModule):
         preds = self.tokenizer.batch_decode(gen_ids, skip_special_tokens=True)
         return [p.split("\n")[0].strip() for p in preds]
 
-    def _check_reconstruction(self, pred: str, word: str) -> bool:
-        """Проверяет, что склейка морфем из предсказания даёт исходное слово."""
-        reconstructed = "".join(
-            part.split(":")[0] for part in pred.split("/") if ":" in part
-        )
-        return reconstructed == word
+    VALID_TAGS = {"ROOT", "PREF", "SUFF", "END", "POST", "LINK", "HYPN"}
+
+    def _check_reconstruction(
+        self, pred: str, word: str, lang: str | None = None
+    ) -> bool:
+        if not pred:
+            return False
+
+        pred = unicodedata.normalize("NFC", pred)
+        word = unicodedata.normalize("NFC", word)
+
+        allowed_tags = self._get_valid_tags(lang)
+        reconstructed_chars: list[str] = []
+
+        for part in pred.split("/"):
+            if ":" not in part:
+                return False
+            morph, tag = part.rsplit(":", 1)
+            if not morph or tag not in allowed_tags:
+                return False
+            reconstructed_chars.append(morph)
+
+        return unicodedata.normalize(
+            "NFC", "".join(reconstructed_chars)
+        ) == unicodedata.normalize("NFC", word)
 
     def _generate_with_retry(
         self,
@@ -379,6 +498,7 @@ class MorphSegModule(L.LightningModule):
         input_ids = batch["input_ids"]
         attention_mask = batch["attention_mask"]
         words: list[str] = batch["word"]
+        langs: list[str] = batch.get("lang", ["default"] * len(words))
 
         gen_ids = self._generate_forward(
             input_ids, attention_mask, self._build_gen_kwargs("base")
@@ -386,7 +506,8 @@ class MorphSegModule(L.LightningModule):
         final_preds = self._decode_and_clean(gen_ids)
 
         recon_ok = [
-            self._check_reconstruction(p, w) for p, w in zip(final_preds, words)
+            self._check_reconstruction(p, w, l)
+            for p, w, l in zip(final_preds, words, langs)
         ]
         needs_retry_idx = [i for i, ok in enumerate(recon_ok) if not ok]
         n_initial_fail = len(needs_retry_idx)
@@ -415,7 +536,9 @@ class MorphSegModule(L.LightningModule):
                 new_needs_retry: list[int] = []
                 for local_idx, global_idx in enumerate(needs_retry_idx):
                     new_pred = retry_preds[local_idx]
-                    if self._check_reconstruction(new_pred, words[global_idx]):
+                    if self._check_reconstruction(
+                        new_pred, words[global_idx], langs[global_idx]
+                    ):
                         final_preds[global_idx] = new_pred
                     else:
                         new_needs_retry.append(global_idx)
@@ -467,11 +590,12 @@ class MorphSegModule(L.LightningModule):
 
     def _log_and_save_analysis(
         self,
-        mode: tp.Literal["val", "test"],
+        mode: str,
         words: list[str],
         targets: list[str],
         preds: list[str],
         metrics: dict[str, float] | None = None,
+        lang: str | None = None,
     ) -> None:
         """Единая точка: логирует сводку и сохраняет все предсказания в файл."""
         assert len(words) == len(targets) == len(preds), (
@@ -483,8 +607,8 @@ class MorphSegModule(L.LightningModule):
         n_correct = 0
         n_recon_ok = 0
         for w, t, p in zip(words, targets, preds):
-            correct = t == p
-            recon = self._check_reconstruction(p, w)
+            correct = unicodedata.normalize("NFC", t) == unicodedata.normalize("NFC", p)
+            recon = self._check_reconstruction(p, w, lang)
             records.append(
                 {
                     "word": w,
@@ -566,7 +690,6 @@ class MorphSegModule(L.LightningModule):
         """
         epoch = self.current_epoch
 
-        # --- полный JSON со всеми примерами ---
         full_path = os.path.join(self.save_path, f"{mode}_ep{epoch:03d}_full.json")
         payload = {
             "mode": mode,
@@ -584,7 +707,6 @@ class MorphSegModule(L.LightningModule):
             json.dump(payload, f, ensure_ascii=False, indent=2)
         logger.info("[%s] saved full predictions → %s", mode, full_path)
 
-        # --- JSON только с ошибками ---
         if n_errors:
             err_path = os.path.join(self.save_path, f"{mode}_ep{epoch:03d}_errors.json")
             errors = [r for r in records if not r["correct"]]

@@ -17,7 +17,7 @@ def build_scheduler(
 
     if scheduler_cfg._target_ == "torch.optim.lr_scheduler.SequentialLR":
         scheduler_cfg.schedulers[0].total_iters = warmup_steps
-        scheduler_cfg.schedulers[1].T_max = total_steps - warmup_steps
+        scheduler_cfg.schedulers[1].T_max = max(1, total_steps - warmup_steps)
         scheduler_cfg.milestones = [warmup_steps]
 
         scheduler = hydra.utils.call(scheduler_cfg)

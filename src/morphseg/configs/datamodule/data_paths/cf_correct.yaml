@@ -1,0 +1,9 @@
+train:
+  path: data/counterfactual/bel_200.txt
+  lang: "bel"
+
+val:
+  - path: data/counterfactual/bel_common_100.txt
+    lang: "bel"
+  - path: data/counterfactual/ru_post_100.txt
+    lang: "ru"

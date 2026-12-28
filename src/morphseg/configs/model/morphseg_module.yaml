@@ -10,11 +10,12 @@ model_cfg:
   trust_remote_code: true
   use_grad_checkpointing: true
   clean_memory_every_nsteps: 50
+  attn_implementation: eager
 
 log_cfg:
   max_epochs: ${trainer.max_epochs}
-  val_every_nepochs: 3
-  num_print_sample: 3
+  val_every_nepochs: 1
+  num_print_sample: 0
 
 quantization_cfg:
   use_quantization: true
@@ -24,15 +25,15 @@ quantization_cfg:
   bnb_4bit_use_double_quant: true
 
 optimizer_cfg:
-  _target_: bitsandbytes.optim.PagedAdamW8bit
-  lr: 2e-4
-  betas: [0.9, 0.999]
+  _target_: torch.optim.AdamW
+  lr: 1e-4
+  betas: [0.9, 0.95]
   weight_decay: 0.01
 
 scheduler_cfg:
   _target_: morphseg.scheduler.build_scheduler
   total_steps: ${trainer.max_epochs}
-  warmup_ratio: 0.1
+  warmup_ratio: 0.05
 
   scheduler_cfg:
     _target_: torch.optim.lr_scheduler.SequentialLR
@@ -68,3 +69,4 @@ lora_cfg:
     - down_proj
   bias: none
   task_type: CAUSAL_LM
+  exclude_modules: .*(vision_tower|multi_modal_projector).*

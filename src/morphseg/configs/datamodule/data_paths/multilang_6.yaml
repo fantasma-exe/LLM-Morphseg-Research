@@ -1,0 +1,39 @@
+train:
+  - path: data/morphodict/morphodict-bel/1/train.txt
+    lang: "bel"
+    max_samples: 1000
+  - path: data/morphodict/morphodict-ces/1/train.txt
+    lang: "ces"
+    max_samples: 1000
+  - path: data/morphodict/morphodict-hrv/1/train.txt
+    lang: "hrv"
+    max_samples: 1000
+  - path: data/morphodict/morphodict-k/1/train.txt
+    lang: "ru"
+    max_samples: 1000
+  - path: data/morphodict/morphodict-pol/1/train.txt
+    lang: "pol"
+    max_samples: 1000
+  - path: data/morphodict/morphodict-slv/1/train.txt
+    lang: "slv"
+    max_samples: 1000
+
+val:
+  - path: data/morphodict/morphodict-bel/1/test.txt
+    lang: "bel"
+    max_samples: 150
+  - path: data/morphodict/morphodict-ces/1/test.txt
+    lang: "ces"
+    max_samples: 150
+  - path: data/morphodict/morphodict-hrv/1/test.txt
+    lang: "hrv"
+    max_samples: 150
+  - path: data/morphodict/morphodict-k/1/test.txt
+    lang: "ru"
+    max_samples: 150
+  - path: data/morphodict/morphodict-pol/1/test.txt
+    lang: "pol"
+    max_samples: 150
+  - path: data/morphodict/morphodict-slv/1/test.txt
+    lang: "slv"
+    max_samples: 150

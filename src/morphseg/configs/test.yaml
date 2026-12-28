@@ -10,8 +10,9 @@ experiment:
   name: base_tikhonov
   id: 0
 
-test:                        # ← NEW
-  init_from: default         # имя стейджа, чей best_ckpt тестируем
+test:                        
+  init_from: default
+  ckpt_path: null
 
 run:
   dir: outputs/${now:%Y-%m-%d}/${now:%H-%M-%S}/test
