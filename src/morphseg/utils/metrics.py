@@ -39,12 +39,12 @@ class MorphemeMetrics:
         return spans, "".join(morphemes), valid_format
 
     @classmethod
-    def is_valid_segmentation(cls, segmentation: str, word: str) -> bool:
-        """Check the output format and whether its spans index the NFC word."""
+    def check_segmentation(cls, segmentation: str, word: str) -> tuple[bool, bool]:
+        """Return format validity and reconstruction of the NFC word."""
         _, reconstructed, valid_format = cls._parse_to_spans(
             unicodedata.normalize("NFC", segmentation)
         )
-        return valid_format and reconstructed == unicodedata.normalize("NFC", word)
+        return valid_format, reconstructed == unicodedata.normalize("NFC", word)
 
     def compute(
         self, preds: list[str], targets: list[str], words: list[str]

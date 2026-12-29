@@ -419,7 +419,6 @@ class MorphSegModule(L.LightningModule):
                 targets=l_targets,
                 preds=l_preds,
                 metrics=m,
-                lang=lang,
             )
 
         if per_lang_metrics:
@@ -594,7 +593,6 @@ class MorphSegModule(L.LightningModule):
         targets: list[str],
         preds: list[str],
         metrics: dict[str, float] | None = None,
-        lang: str | None = None,
     ) -> None:
         """Единая точка: логирует сводку и сохраняет все предсказания в файл."""
         assert len(words) == len(targets) == len(preds), (
@@ -606,22 +604,24 @@ class MorphSegModule(L.LightningModule):
         n_correct = 0
         n_recon_ok = 0
         for w, t, p in zip(words, targets, preds):
+            valid_format, reconstructs = MorphemeMetrics.check_segmentation(p, w)
             correct = (
-                unicodedata.normalize("NFC", t) == unicodedata.normalize("NFC", p)
-                and MorphemeMetrics.is_valid_segmentation(p, w)
+                valid_format
+                and reconstructs
+                and unicodedata.normalize("NFC", t) == unicodedata.normalize("NFC", p)
             )
-            recon = self._check_reconstruction(p, w, lang)
             records.append(
                 {
                     "word": w,
                     "target": t,
                     "pred": p,
                     "correct": correct,
-                    "reconstructs": recon,
+                    "valid_format": valid_format,
+                    "reconstructs": reconstructs,
                 }
             )
             n_correct += int(correct)
-            n_recon_ok += int(recon)
+            n_recon_ok += int(reconstructs)
 
         n_total = len(records)
         n_errors = n_total - n_correct

@@ -41,7 +41,7 @@ The DataModule uses `input` (the word), `output` (the reference segmentation), a
 
 The model loads Hugging Face weights available in the execution environment, applies PEFT LoRA, and can use quantization. Validation computes loss and scores the first greedy generation. Test scores the first greedy generation as well. Set `model.generation.max_retries` above zero to opt in to additional sampled attempts after reconstruction failures.
 
-The scorer normalizes strings to Unicode NFC. Predictions with malformed syntax or a failed reconstruction receive zero credit for exact segmentation, boundary matches, tag matches, and character accuracy. For span precision and recall, parsed predicted spans and all gold spans still count in the denominators. `format_error_rate` counts malformed outputs, and `hallucination_rate` counts outputs whose parsed morphemes do not reconstruct the input. Metrics are computed per language and aggregated into macro averages.
+Evaluation scores the first decoded line after Unicode NFC normalization. Predictions with malformed syntax or a failed reconstruction receive zero credit for exact segmentation, boundary matches, tag matches, and character accuracy. For span precision and recall, parsed predicted spans and all gold spans still count in the denominators. Any nonblank tag field is syntactically valid. Tags are compared with the reference during scoring, so a wrong tag can still receive credit for correct boundaries. Opt-in retry also checks the tag inventory of the language. `format_error_rate` and `hallucination_rate` count failures of the separate `valid_format` and `reconstructs` checks saved for each prediction. Metrics are computed per language and aggregated into macro averages.
 
 ## Stage state and run artifacts
 

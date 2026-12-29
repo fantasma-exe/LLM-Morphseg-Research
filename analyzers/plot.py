@@ -8,7 +8,6 @@ import json
 import re
 import unicodedata
 from pathlib import Path
-from typing import Any
 
 import matplotlib
 
@@ -127,14 +126,6 @@ def to_char_tags(parts: list[tuple[str, str]]) -> list[str]:
     return out
 
 
-def extract_metric(d: dict[str, Any], candidates: tuple[str, ...]) -> float | None:
-    for k in candidates:
-        if k in d and isinstance(d[k], (int, float)):
-            val = float(d[k])
-            return val * 100.0 if val <= 1.0 else val
-    return None
-
-
 def compute_lang_metrics(json_path: Path, use_nfc: bool) -> dict[str, float]:
     data = json.loads(json_path.read_text(encoding="utf-8"))
     examples = data.get("examples", [])
@@ -142,33 +133,11 @@ def compute_lang_metrics(json_path: Path, use_nfc: bool) -> dict[str, float]:
     if n == 0:
         raise ValueError(f"Пустой список examples в {json_path}")
 
-    # A stored format-error rate identifies metrics from the strict scorer.
-    saved_m = data.get("metrics") if isinstance(data.get("metrics"), dict) else None
-    if saved_m and "format_error_rate" in saved_m and not use_nfc:
-        wa = extract_metric(saved_m, ("word_accuracy", "word_acc", "exact_match"))
-        uwa = extract_metric(saved_m, ("unlabeled_word_accuracy", "unlabeled_word_acc"))
-        f1 = extract_metric(saved_m, ("morpheme_f1_full", "morpheme_f1", "f1"))
-        uf1 = extract_metric(saved_m, ("unlabeled_morpheme_f1", "unlabeled_f1"))
-        ca = extract_metric(
-            saved_m, ("char_level_accuracy", "char_accuracy", "char_acc")
-        )
-        hr = extract_metric(saved_m, ("hallucination_rate", "recon_fail_rate"))
-        if all(v is not None for v in (wa, uwa, f1, uf1, ca, hr)):
-            return {
-                "n": float(n),
-                "word_acc": wa,
-                "unlab_wa": uwa,
-                "morph_f1": f1,
-                "unlab_f1": uf1,
-                "char_acc": ca,
-                "halluc_rate": hr,
-            }
-
-    # Иначе считаем напрямую по examples
+    # Recompute from examples using the requested normalization in every language.
     wa_ok = uwa_ok = rec_ok = 0
     tp_lab = pred_lab = gold_lab = 0
     tp_unl = pred_unl = gold_unl = 0
-    char_ok = char_tot = 0
+    char_accuracy_sum = 0.0
 
     for r in examples:
         w = norm_str(str(r["word"]), use_nfc)
@@ -198,11 +167,11 @@ def compute_lang_metrics(json_path: Path, use_nfc: bool) -> dict[str, float]:
         pred_unl += len(p_unl)
         gold_unl += len(t_unl)
 
-        t_ct = to_char_tags(t_parts)
-        p_ct = to_char_tags(p_parts)
-        if valid_prediction:
-            char_ok += sum(t_tag == p_tag for t_tag, p_tag in zip(t_ct, p_ct))
-        char_tot += max(len(t_ct), len(p_ct))
+        if valid_prediction and w:
+            t_ct = to_char_tags(t_parts)
+            p_ct = to_char_tags(p_parts)
+            char_correct = sum(t_tag == p_tag for t_tag, p_tag in zip(t_ct, p_ct))
+            char_accuracy_sum += char_correct / len(w)
 
     f1_lab = (200.0 * tp_lab / (pred_lab + gold_lab)) if (pred_lab + gold_lab) else 0.0
     f1_unl = (200.0 * tp_unl / (pred_unl + gold_unl)) if (pred_unl + gold_unl) else 0.0
@@ -213,7 +182,7 @@ def compute_lang_metrics(json_path: Path, use_nfc: bool) -> dict[str, float]:
         "unlab_wa": 100.0 * uwa_ok / n,
         "morph_f1": f1_lab,
         "unlab_f1": f1_unl,
-        "char_acc": 100.0 * char_ok / max(1, char_tot),
+        "char_acc": 100.0 * char_accuracy_sum / n,
         "halluc_rate": 100.0 * (n - rec_ok) / n,
     }
 
