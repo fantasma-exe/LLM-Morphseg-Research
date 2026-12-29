@@ -1,0 +1,7 @@
+defaults:
+  - with_code_char_like
+  - _self_
+
+user: |
+  Word: {word} ( {spaced_word} )
+  Answer:

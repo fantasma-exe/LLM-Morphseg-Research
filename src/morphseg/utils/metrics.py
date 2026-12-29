@@ -1,7 +1,6 @@
-from typing import Any
+import unicodedata
 
 import numpy as np
-import unicodedata
 
 
 class MorphemeMetrics:
@@ -16,34 +15,40 @@ class MorphemeMetrics:
             "HYPN",
         }
 
-    def _parse_to_spans(
-        self, prediction: str, original_word: str
-    ) -> tuple[list[tuple[int, int, str]], bool]:
-        if not prediction or not isinstance(prediction, str):
-            return [], False
-
-        parts = prediction.split("/")
+    @staticmethod
+    def _parse_to_spans(segmentation: str) -> tuple[list[tuple[int, int, str]], str, bool]:
         spans = []
         current_idx = 0
-        reconstructed = ""
+        morphemes = []
+        valid_format = True
 
-        for part in parts:
-            if ":" not in part:
+        for part in segmentation.split("/"):
+            morpheme, separator, tag = part.rpartition(":")
+            if not separator:
+                valid_format = False
                 continue
 
-            morpheme, tag = part.rsplit(":", 1)
+            if not morpheme or not tag.strip():
+                valid_format = False
             start = current_idx
             end = current_idx + len(morpheme)
             spans.append((start, end, tag))
             current_idx = end
-            reconstructed += morpheme
+            morphemes.append(morpheme)
 
-        is_hallucination = unicodedata.normalize("NFC", reconstructed) != original_word
-        return spans, is_hallucination
+        return spans, "".join(morphemes), valid_format
+
+    @classmethod
+    def is_valid_segmentation(cls, segmentation: str, word: str) -> bool:
+        """Check the output format and whether its spans index the NFC word."""
+        _, reconstructed, valid_format = cls._parse_to_spans(
+            unicodedata.normalize("NFC", segmentation)
+        )
+        return valid_format and reconstructed == unicodedata.normalize("NFC", word)
 
     def compute(
         self, preds: list[str], targets: list[str], words: list[str]
-    ) -> dict[str, Any]:
+    ) -> dict[str, float]:
         preds = [unicodedata.normalize("NFC", pred) for pred in preds]
         targets = [unicodedata.normalize("NFC", target) for target in targets]
         words = [unicodedata.normalize("NFC", word) for word in words]
@@ -55,30 +60,31 @@ class MorphemeMetrics:
         total_word_acc = 0
         total_unlabeled_word_acc = 0
         total_char_acc = 0.0
+        format_error_count = 0
         hallucinations_count = 0
 
-        for p_str, t_str, word in zip(preds, targets, words):
-            p_spans, is_halluc = self._parse_to_spans(p_str, word)
-            t_spans, _ = self._parse_to_spans(t_str, word)
+        for pred, target, word in zip(preds, targets, words, strict=True):
+            p_spans, reconstructed, valid_format = self._parse_to_spans(pred)
+            t_spans, _, _ = self._parse_to_spans(target)
 
-            if is_halluc:
-                hallucinations_count += 1
+            # Offsets must index the NFC word. Normalizing across predicted
+            # morpheme boundaries here could change those offsets.
+            reconstructs = reconstructed == word
+            format_error_count += not valid_format
+            hallucinations_count += not reconstructs
+            valid_prediction = valid_format and reconstructs
 
-            if p_str == t_str:
-                total_word_acc += 1
+            if valid_prediction:
+                total_word_acc += pred == target
+                p_bounds = [(start, end) for start, end, _ in p_spans]
+                t_bounds = [(start, end) for start, end, _ in t_spans]
+                total_unlabeled_word_acc += p_bounds == t_bounds
+                if word:
+                    total_char_acc += self._calculate_char_accuracy(
+                        p_spans, t_spans, len(word)
+                    )
 
-            p_bounds = [(s, e) for s, e, _ in p_spans]
-            t_bounds = [(s, e) for s, e, _ in t_spans]
-            if not is_halluc and p_bounds == t_bounds:
-                total_unlabeled_word_acc += 1
-
-            word_len = len(word)
-            if word_len > 0:
-                total_char_acc += self._calculate_char_accuracy(
-                    p_spans, t_spans, word_len
-                )
-
-            self._update_span_stats(p_spans, t_spans, stats)
+            self._update_span_stats(p_spans, t_spans, stats, match=valid_prediction)
 
         results: dict[str, float] = {}
         for m_type, (tp, fp, fn) in stats.items():
@@ -100,32 +106,35 @@ class MorphemeMetrics:
                 "word_accuracy": total_word_acc / n,
                 "unlabeled_word_accuracy": total_unlabeled_word_acc / n,
                 "char_level_accuracy": total_char_acc / n,
+                "format_error_rate": format_error_count / n,
                 "hallucination_rate": hallucinations_count / n,
             }
         )
 
         return results
 
-    def _update_span_stats(self, p_spans, t_spans, stats):
+    def _update_span_stats(self, p_spans, t_spans, stats, *, match: bool):
         p_set = set(p_spans)
         t_set = set(t_spans)
+        # Keep predicted and gold spans in the denominators for invalid answers.
+        matched = p_set & t_set if match else set()
 
-        stats["_all_"][0] += len(p_set & t_set)
-        stats["_all_"][1] += len(p_set - t_set)
-        stats["_all_"][2] += len(t_set - p_set)
+        stats["_all_"][0] += len(matched)
+        stats["_all_"][1] += len(p_set) - len(matched)
+        stats["_all_"][2] += len(t_set) - len(matched)
 
         p_unlab = {(s, e) for s, e, _ in p_spans}
         t_unlab = {(s, e) for s, e, _ in t_spans}
-        stats["_unlabeled_"][0] += len(p_unlab & t_unlab)
-        stats["_unlabeled_"][1] += len(p_unlab - t_unlab)
-        stats["_unlabeled_"][2] += len(t_unlab - p_unlab)
+        matched_unlab = len(p_unlab & t_unlab) if match else 0
+        stats["_unlabeled_"][0] += matched_unlab
+        stats["_unlabeled_"][1] += len(p_unlab) - matched_unlab
+        stats["_unlabeled_"][2] += len(t_unlab) - matched_unlab
 
         for m_type in self.allowed_types:
-            p_filtered = {s for s in p_set if s[2] == m_type}
-            t_filtered = {s for s in t_set if s[2] == m_type}
-            stats[m_type][0] += len(p_filtered & t_filtered)
-            stats[m_type][1] += len(p_filtered - t_filtered)
-            stats[m_type][2] += len(t_filtered - p_filtered)
+            matched_tag = sum(tag == m_type for _, _, tag in matched)
+            stats[m_type][0] += matched_tag
+            stats[m_type][1] += sum(tag == m_type for _, _, tag in p_set) - matched_tag
+            stats[m_type][2] += sum(tag == m_type for _, _, tag in t_set) - matched_tag
 
     def _calculate_char_accuracy(self, p_spans, t_spans, length):
         p_mask = np.full(length, -1, dtype=int)

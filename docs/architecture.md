@@ -16,7 +16,7 @@ The main stack is Python 3.13+, Hydra/OmegaConf, PyTorch Lightning, Hugging Face
 | `src/morphseg/models/` | LLM loading, LoRA, training, generation, validation, and test. |
 | `src/morphseg/stage/`, `src/morphseg/utils/` | Stage state, checkpoints, metrics, and shared utilities. |
 | `analyzers/` | AI-generated scripts for separate analysis tasks, with no unified pipeline. Inspect each script's inputs and assumptions before use. |
-| `scripts/` | Local synchronization and cluster run scripts; intentionally excluded from Git. |
+| `scripts/` | Local synchronization and cluster run scripts. Local scripts are ignored by default. The multi18 language-code launcher is versioned alongside its configs. |
 | `outputs/`, `cluster_results/`, `plots/` | Run outputs, results pulled from the cluster, and saved plots, respectively. The first two directories are excluded from Git. |
 | `tools/` | Local tools, excluded from Git. |
 | `data/` | Datasets on the cluster and local smoke data under `data/smoke/`; excluded from Git. |
@@ -31,7 +31,7 @@ local edit → synchronize with cluster → scripts/run/*.sh on the cluster
     → pull results into cluster_results/ → analysis with analyzers/
 ```
 
-This is the workflow described by the project owner. Because `scripts/` is excluded from Git, its contents depend on the local and cluster environments. Regular train/test runs do not execute locally. The separate `scripts/run/smoke.sh` is a local integration test of the same pipeline: it uses a small model, smoke configurations, a limited dataset under `data/smoke/`, and a CPU Trainer. The smoke dataset and script are present in the owner's local working copy but are not part of a clean Git checkout.
+This is the workflow described by the project owner. Local scripts and tools vary across the local and cluster environments. Regular train/test runs do not execute locally. The separate `scripts/run/smoke.sh` is a local integration test of the same pipeline: it uses a small model, smoke configurations, a limited dataset under `data/smoke/`, and a CPU Trainer. The smoke dataset and script are present in the owner's local working copy but are not part of a clean Git checkout.
 
 `do-train` and `run-test` are declared in `pyproject.toml` and lead to `cli/train.py` and `cli/test.py`. These entry points instantiate the tokenizer, DataModule, model, logger, and Trainer through Hydra. A run script overrides values from `configs/train.yaml` or `configs/test.yaml` and their config groups. Identify a particular run's parameters from the script used and the saved `.hydra/config.yaml`, not from one default file. For example, the default model in `configs/model/morphseg_module.yaml` is a tiny-random model and does not identify the LLM used in an experiment.
 
@@ -39,7 +39,9 @@ This is the workflow described by the project owner. Because `scripts/` is exclu
 
 The DataModule uses `input` (the word), `output` (the reference segmentation), and `lang`; some modes also use `reasoning`. It reads text and JSON/JSONL files, can combine multiple sources, and supports size limits or upsampling through `configs/datamodule/data_paths/`. It builds messages from a prompt template, tokenizes them, and stores the cache under `.cache/tokenized/`. Building the cache requires train and validation data even for a test run; a test split is added when available.
 
-The model loads Hugging Face weights available in the execution environment, applies PEFT LoRA, and can use quantization. Validation includes both loss and generated segmentations; test uses generation. Metrics in `src/morphseg/utils/metrics.py` cover exact segmentation, boundaries without tags, morpheme precision/recall/F1, character accuracy, and reconstruction of the original word. Results are computed per language and aggregated into macro metrics. Consult the implementation for exact metric semantics; strings are normalized to Unicode NFC.
+The model loads Hugging Face weights available in the execution environment, applies PEFT LoRA, and can use quantization. Validation computes loss and scores the first greedy generation. Test scores the first greedy generation as well. Set `model.generation.max_retries` above zero to opt in to additional sampled attempts after reconstruction failures.
+
+The scorer normalizes strings to Unicode NFC. Predictions with malformed syntax or a failed reconstruction receive zero credit for exact segmentation, boundary matches, tag matches, and character accuracy. For span precision and recall, parsed predicted spans and all gold spans still count in the denominators. `format_error_rate` counts malformed outputs, and `hallucination_rate` counts outputs whose parsed morphemes do not reconstruct the input. Metrics are computed per language and aggregated into macro averages.
 
 ## Stage state and run artifacts
 

@@ -8,6 +8,10 @@ The project studies which parts of morphological segmentation LLMs can learn: pr
 
 The root-disjoint OOV split is the important generalization setting. Random word splits can share roots between train and test and therefore answer a different, easier question. For multilingual results, report per-language metrics as well as the 18-language macro average. Compare text under Unicode NFC normalization; earlier runs used a different `logic_version`, so their metrics require that caveat.
 
+The language-code experiment uses first-pass greedy predictions for validation and test. The anchored runs below used retries and the earlier scorer, which could award span credit to invalid outputs.
+
+On the cluster, `sbatch scripts/run/multi18_language_code.sh` runs two Qwen3-4B SFT stages and evaluates each checkpoint and the base model with both inference prompts. Both SFT stages use temperature sampling with alpha 0.5 and the same sampler seed. The number of draws per epoch equals the size of the training split. The job writes training stages under `train/<condition>/` and evaluations under `test/<weights>/<condition>/` so each evaluation keeps its own `run_info.json`.
+
 ## Research trajectory
 
 | Scenario | What was tried | Current conclusion | Evidence status |

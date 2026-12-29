@@ -98,10 +98,9 @@ def parse_morphs(s: str) -> tuple[list[tuple[str, str]], bool]:
     for chunk in s.split("/"):
         if ":" not in chunk:
             ok = False
-            parts.append((chunk, ""))
             continue
         m, t = chunk.rsplit(":", 1)
-        if not m or not t:
+        if not m or not t.strip():
             ok = False
         parts.append((m, t))
     return parts, ok
@@ -143,12 +142,12 @@ def compute_lang_metrics(json_path: Path, use_nfc: bool) -> dict[str, float]:
     if n == 0:
         raise ValueError(f"Пустой список examples в {json_path}")
 
-    # Если считаем сырые (без --nfc) и в JSON уже лежат готовые метрики из MorphemeMetrics — используем их
+    # A stored format-error rate identifies metrics from the strict scorer.
     saved_m = data.get("metrics") if isinstance(data.get("metrics"), dict) else None
-    if saved_m and not use_nfc:
+    if saved_m and "format_error_rate" in saved_m and not use_nfc:
         wa = extract_metric(saved_m, ("word_accuracy", "word_acc", "exact_match"))
         uwa = extract_metric(saved_m, ("unlabeled_word_accuracy", "unlabeled_word_acc"))
-        f1 = extract_metric(saved_m, ("morpheme_f1", "f1", "morpheme_f1_micro"))
+        f1 = extract_metric(saved_m, ("morpheme_f1_full", "morpheme_f1", "f1"))
         uf1 = extract_metric(saved_m, ("unlabeled_morpheme_f1", "unlabeled_f1"))
         ca = extract_metric(
             saved_m, ("char_level_accuracy", "char_accuracy", "char_acc")
@@ -179,31 +178,30 @@ def compute_lang_metrics(json_path: Path, use_nfc: bool) -> dict[str, float]:
         t_parts, _ = parse_morphs(t)
         p_parts, p_valid = parse_morphs(p)
 
-        rec_str = norm_str("".join(m for m, _ in p_parts), use_nfc)
-        is_rec = bool(p_valid and p_parts and rec_str == w)
-        if is_rec:
-            rec_ok += 1
+        reconstructs = "".join(m for m, _ in p_parts) == w
+        rec_ok += reconstructs
+        valid_prediction = p_valid and reconstructs
 
-        if p == t:
+        if valid_prediction and p == t:
             wa_ok += 1
 
-        if is_rec and [m for m, _ in p_parts] == [m for m, _ in t_parts]:
+        if valid_prediction and [m for m, _ in p_parts] == [m for m, _ in t_parts]:
             uwa_ok += 1
 
         t_lab, t_unl = to_spans(t_parts)
         p_lab, p_unl = to_spans(p_parts)
-        tp_lab += len(t_lab & p_lab)
+        if valid_prediction:
+            tp_lab += len(t_lab & p_lab)
+            tp_unl += len(t_unl & p_unl)
         pred_lab += len(p_lab)
         gold_lab += len(t_lab)
-
-        tp_unl += len(t_unl & p_unl)
         pred_unl += len(p_unl)
         gold_unl += len(t_unl)
 
         t_ct = to_char_tags(t_parts)
         p_ct = to_char_tags(p_parts)
-        m_len = min(len(t_ct), len(p_ct))
-        char_ok += sum(1 for i in range(m_len) if t_ct[i] == p_ct[i])
+        if valid_prediction:
+            char_ok += sum(t_tag == p_tag for t_tag, p_tag in zip(t_ct, p_ct))
         char_tot += max(len(t_ct), len(p_ct))
 
     f1_lab = (200.0 * tp_lab / (pred_lab + gold_lab)) if (pred_lab + gold_lab) else 0.0

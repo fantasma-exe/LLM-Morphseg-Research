@@ -322,7 +322,7 @@ class MorphSegModule(L.LightningModule):
                 self.current_epoch + 1
             ) == self.log_cfg.max_epochs
             if should_generate:
-                clean_preds = self._generate_with_retry(batch, max_retries=2)
+                clean_preds = self._generate_predictions(batch)
 
                 self.validation_step_outputs.append(
                     {
@@ -346,7 +346,7 @@ class MorphSegModule(L.LightningModule):
             torch.cuda.empty_cache()
 
     def test_step(self, batch, batch_idx) -> None:
-        clean_preds = self._generate_with_retry(batch, max_retries=2)
+        clean_preds = self._generate_predictions(batch)
 
         self.test_step_outputs.append(
             {
@@ -431,7 +431,7 @@ class MorphSegModule(L.LightningModule):
             self.log_dict(macro_metrics, prog_bar=False, on_step=False, on_epoch=True)
 
     # =========================================================================
-    # 4. RETRY GENERATION AND MECHANISM
+    # 4. GENERATION
     # =========================================================================
 
     def _get_valid_tags(self, lang: str | None = None) -> set[str]:
@@ -490,21 +490,20 @@ class MorphSegModule(L.LightningModule):
             "NFC", "".join(reconstructed_chars)
         ) == unicodedata.normalize("NFC", word)
 
-    def _generate_with_retry(
-        self,
-        batch: dict[str, tp.Any],
-        max_retries: int = 2,
-    ) -> list[str]:
+    def _generate_predictions(self, batch: dict[str, tp.Any]) -> list[str]:
         input_ids = batch["input_ids"]
         attention_mask = batch["attention_mask"]
-        words: list[str] = batch["word"]
-        langs: list[str] = batch.get("lang", ["default"] * len(words))
 
         gen_ids = self._generate_forward(
             input_ids, attention_mask, self._build_gen_kwargs("base")
         )
         final_preds = self._decode_and_clean(gen_ids)
+        max_retries = int(self.gen_cfg.get("max_retries", 0))
+        if max_retries <= 0:
+            return final_preds
 
+        words: list[str] = batch["word"]
+        langs: list[str] = batch.get("lang", ["default"] * len(words))
         recon_ok = [
             self._check_reconstruction(p, w, l)
             for p, w, l in zip(final_preds, words, langs)
@@ -607,7 +606,10 @@ class MorphSegModule(L.LightningModule):
         n_correct = 0
         n_recon_ok = 0
         for w, t, p in zip(words, targets, preds):
-            correct = unicodedata.normalize("NFC", t) == unicodedata.normalize("NFC", p)
+            correct = (
+                unicodedata.normalize("NFC", t) == unicodedata.normalize("NFC", p)
+                and MorphemeMetrics.is_valid_segmentation(p, w)
+            )
             recon = self._check_reconstruction(p, w, lang)
             records.append(
                 {
