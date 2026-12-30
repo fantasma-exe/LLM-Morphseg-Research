@@ -1,6 +1,6 @@
 # Research overview
 
-Updated: 2026-12-27. This is a short map of the research, not a record of every run. Experiment-specific analysis should live in separate reports organized by research question. Code and artifact locations are described in [the architecture guide](../architecture.md).
+Updated 2026-12-30. This page tracks the research trajectory and next steps. Each research question has its own scenario report. Code and artifact locations are described in [the architecture guide](../architecture.md).
 
 ## Question and evaluation
 
@@ -10,7 +10,15 @@ The root-disjoint OOV split is the important generalization setting. Random word
 
 The language-code experiment uses first-pass greedy predictions for validation and test. The anchored runs below used retries and the earlier scorer, which could award span credit to invalid outputs.
 
-On the cluster, `sbatch scripts/run/multi18_language_code.sh` runs two Qwen3-4B SFT stages and evaluates each checkpoint and the base model with both inference prompts. Both SFT stages use temperature sampling with alpha 0.5 and the same sampler seed. The number of draws per epoch equals the size of the training split. The job writes training stages under `train/<condition>/` and evaluations under `test/<weights>/<condition>/` so each evaluation keeps its own `run_info.json`.
+## Active and planned scenarios
+
+| Scenario | Status | Next step |
+| --- | --- | --- |
+| [Language-code effect on Qwen3-4B multi18](scenarios/qwen3-4b-language-code-effect.md) | Submitted to Slurm, as reported by the owner. | Collect the two SFT runs and six evaluations. Verify the configs and compare the code-on and code-off results within each set of weights. |
+| Effect of temperature sampling | Planned. Both SFT runs in the current matrix use the same sampler. | Compare alpha 0.5 and 1.0 with the same replacement policy and training budget to measure the effect of language reweighting. |
+| [Language-code swaps on held-out words](scenarios/qwen3-4b-language-code-mechanism.md) | Prior evidence comes from selected examples. | Select new OOV examples before inspecting their responses. Measure how swapping the code changes boundaries and tags. |
+| Larger model on multi18 | Deferred. | Use the new Qwen3-4B results to choose a comparison and check the memory budget. |
+| Reruns of earlier scenarios | Deferred. | Identify earlier conclusions that need a controlled rerun under the current pipeline. |
 
 ## Research trajectory
 
@@ -18,7 +26,7 @@ On the cluster, `sbatch scripts/run/multi18_language_code.sh` runs two Qwen3-4B 
 | --- | --- | --- | --- |
 | Monolingual LoRA | Fine-tuning an LLM for Russian and Belarusian; random and root-disjoint splits; zero-, one-, and few-shot prompts and LoRA/training variants. Earlier substantial quantitative work used Qwen3-32B. | On random splits, results were reported as comparable with BERT-like approaches; on OOV roots, quality was substantially worse. The prompt and LoRA variants did not produce a qualitative jump. | Owner's retrospective account. Original run configurations and exact metrics have not been recovered here; do not cite a numeric SOTA comparison from this summary. |
 | Sequential cross-language transfer | Source-language training followed by target-language fine-tuning for `rus→bel`, `pol→ces`, and `hrv→slv`, compared with target-only training. | Small reported gains, without an improvement commensurate with the extra compute. | Owner's retrospective account; exact comparisons are not yet consolidated. |
-| One model for 18 languages | Train with an explicit language code in the prompt on a root-disjoint dataset. Upsampling, sample caps, and temperature sampling were considered for imbalanced training data. | A single model works across all 18 languages, including low-resource ones. Qwen3-4B serves as the multi18 baseline because Qwen3-32B did not fit the available cluster memory for this setup. | Qwen3-4B and Gemma3-4B run artifacts are available in the owner's main checkout. The key train logs say `[SAMPLER] None`: the intended temperature sampler was **not active** in these runs. A no-code training baseline was not tested. |
+| One model for 18 languages | Train with an explicit language code in the prompt on a root-disjoint dataset. Upsampling, sample caps, and temperature sampling were considered for imbalanced training data. | A single model works across all 18 languages, including low-resource ones. Qwen3-4B serves as the multi18 baseline because Qwen3-32B did not fit the available cluster memory for this setup. | Qwen3-4B and Gemma3-4B run artifacts are available in the owner's main checkout. The historical SFT runs used language codes and logged `[SAMPLER] None`. |
 | Language-code mechanism | Language-code counterfactuals, activation patching, attention-head selection, and ablation. | Both Qwen3-4B and corrected Gemma3-4B show intervention effects on selected examples, with per-language exceptions and incomplete separation between tag and boundary behavior. | Primary interpretation JSON is available for both models; see the scenario reports below. |
 
 ## Anchored multilingual runs
