@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import unicodedata
 from pathlib import Path
 from typing import Any
@@ -209,7 +210,15 @@ def find_first_diff(a: list[int], b: list[int]) -> int | None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
+    if sys.argv[1:2] == ["held-out"]:
+        from held_out_counterfactuals import main as collect_held_out
+
+        collect_held_out(sys.argv[2:])
+        return
+
+    parser = argparse.ArgumentParser(
+        epilog="Use `held-out --help` for the run 140809 code-swap protocol."
+    )
     parser.add_argument(
         "--run-dir",
         type=Path,

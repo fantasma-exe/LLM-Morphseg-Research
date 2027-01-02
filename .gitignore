@@ -28,6 +28,9 @@ mlruns/
 cluster_results/
 .cache
 scripts/*
+!scripts/run/
+scripts/run/*
+!scripts/run/multi18_language_code_counterfactuals.sh
 tools/
 /model/
 logs/
@@ -35,6 +38,3 @@ outputs/
 *.ptk
 *.txt
 data/
-
-# Exclude
-!scripts/run/smoke.sh

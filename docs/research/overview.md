@@ -1,6 +1,6 @@
 # Research overview
 
-Updated 2026-12-30. This page tracks the research trajectory and next steps. Each research question has its own scenario report. Code and artifact locations are described in [the architecture guide](../architecture.md).
+Updated 2027-01-02. This page tracks the research trajectory and next steps. Each research question has its own scenario report. Code and artifact locations are described in [the architecture guide](../architecture.md).
 
 ## Question and evaluation
 
@@ -14,9 +14,9 @@ The language-code experiment uses first-pass greedy predictions for validation a
 
 | Scenario | Status | Next step |
 | --- | --- | --- |
-| [Language-code effect on Qwen3-4B multi18](scenarios/qwen3-4b-language-code-effect.md) | Submitted to Slurm, as reported by the owner. | Collect the two SFT runs and six evaluations. Verify the configs and compare the code-on and code-off results within each set of weights. |
+| [Language-code effect on Qwen3-4B multi18](scenarios/qwen3-4b-language-code-effect.md) | Run `140809` verified. Adding the code at test gives +13.61 pp macro exact accuracy after SFT with code, +0.04 pp after SFT without code, and −0.25 pp on Base. | Run held-out code swaps across Base and both SFT checkpoints with a neutral prompt control. |
 | Effect of temperature sampling | Planned. Both SFT runs in the current matrix use the same sampler. | Compare alpha 0.5 and 1.0 with the same replacement policy and training budget to measure the effect of language reweighting. |
-| [Language-code swaps on held-out words](scenarios/qwen3-4b-language-code-mechanism.md) | Prior evidence comes from selected examples. | Select new OOV examples before inspecting their responses. Measure how swapping the code changes boundaries and tags. |
+| [Language-code swaps on held-out words](scenarios/qwen3-4b-held-out-language-code-swaps.md) | Collector and Slurm launcher prepared for four bidirectional language pairs, led by Russian–Belarusian. | Collect the behavioral audit and select separate boundary and tag examples for patching. |
 | Larger model on multi18 | Deferred. | Use the new Qwen3-4B results to choose a comparison and check the memory budget. |
 | Reruns of earlier scenarios | Deferred. | Identify earlier conclusions that need a controlled rerun under the current pipeline. |
 

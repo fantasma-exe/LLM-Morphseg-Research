@@ -262,11 +262,11 @@ def plot_macro_panel(ax: plt.Axes, macro: dict[str, float], n_langs: int) -> Non
     )
     ax.text(
         0.98,
-        0.06,
+        -0.19,
         callout,
         transform=ax.transAxes,
         ha="right",
-        va="bottom",
+        va="top",
         fontsize=8.8,
         color="#1E293B",
         bbox=dict(
@@ -316,7 +316,7 @@ def plot_top_panel(
     ax.invert_yaxis()
     ax.set_yticks(y)
     ax.set_yticklabels(labels)
-    ax.set_xlim(40, 108)
+    ax.set_xlim(0, 108)
     ax.set_xlabel("Score (%)")
     ax.set_title(f"B. Top-{top_k} Strongest Languages", pad=10, loc="left")
     style_axes(ax, "x")
@@ -361,7 +361,13 @@ def plot_top_panel(
             label=f"Macro F1 ({macro['morph_f1']:.1f}%)",
         ),
     ]
-    ax.legend(handles=handles, loc="lower right", fontsize=8.3)
+    ax.legend(
+        handles=handles,
+        loc="upper center",
+        bbox_to_anchor=(0.5, -0.17),
+        fontsize=8.3,
+        ncol=2,
+    )
 
 
 def plot_low_resource_panel(
@@ -422,7 +428,7 @@ def plot_low_resource_panel(
                 f"{v:.1f}",
                 ha="center",
                 va="bottom",
-                fontsize=7.8,
+                fontsize=7.0,
                 fontweight="bold",
                 color="#1E293B",
             )
@@ -448,7 +454,13 @@ def plot_low_resource_panel(
             label=f"18-lang Macro F1 ({macro['morph_f1']:.1f}%)",
         ),
     ]
-    ax.legend(handles=handles, loc="lower right", fontsize=8.0, ncol=2)
+    ax.legend(
+        handles=handles,
+        loc="upper center",
+        bbox_to_anchor=(0.5, -0.11),
+        fontsize=8.0,
+        ncol=2,
+    )
 
 
 def plot_all18_panel(
@@ -475,7 +487,7 @@ def plot_all18_panel(
     ax.invert_yaxis()
     ax.set_yticks(y)
     ax.set_yticklabels([f"{l}" for l in langs], fontsize=8.8)
-    ax.set_xlim(35, 105)
+    ax.set_xlim(0, 105)
     ax.set_xlabel("Score (%)")
     ax.set_title(
         "D. All 18 Languages Overview (Word Acc, Unlabeled WA & F1)", pad=10, loc="left"
@@ -510,7 +522,13 @@ def plot_all18_panel(
             label="Morpheme F1",
         ),
     ]
-    ax.legend(handles=handles, loc="lower right", fontsize=8.0)
+    ax.legend(
+        handles=handles,
+        loc="upper center",
+        bbox_to_anchor=(0.5, -0.13),
+        fontsize=8.0,
+        ncol=2,
+    )
 
 
 def main() -> None:
@@ -581,7 +599,7 @@ def main() -> None:
 
     # 1. Единый дашборд (2x2)
     fig = plt.figure(figsize=(15.5, 10.8))
-    gs = GridSpec(2, 2, figure=fig, height_ratios=[1.0, 1.25], wspace=0.28, hspace=0.32)
+    gs = GridSpec(2, 2, figure=fig, height_ratios=[1.0, 1.25], wspace=0.28, hspace=0.52)
     plot_macro_panel(fig.add_subplot(gs[0, 0]), macro, len(per_lang))
     plot_top_panel(fig.add_subplot(gs[0, 1]), per_lang, macro, top_k=args.top_k)
     plot_low_resource_panel(
